@@ -4,6 +4,7 @@ import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { ExportAspect, ExportQuality, SceneItem, StoryItem } from "../types";
 import { getDirectoryHandle } from "./storage";
 import { isNativeAndroid, nativeSaveFile } from "./nativeBridge";
+import { dataUrlToArrayBuffer } from "./storyMedia";
 
 export function sanitizeFolderName(title: string, isoDate?: string): string {
   const cleanTitle = title
@@ -549,8 +550,7 @@ function renderStoryFrame(options: {
 }
 
 async function decodeSceneAudioBuffers(
-  story: StoryItem,
-  sampleRate = 48000
+  story: StoryItem
 ): Promise<Array<AudioBuffer | null>> {
   const results: Array<AudioBuffer | null> = story.scenes.map(() => null);
   const AudioCtx =
@@ -560,14 +560,21 @@ async function decodeSceneAudioBuffers(
 
   let tempCtx: AudioContext | null = null;
   try {
-    tempCtx = new AudioCtx({ sampleRate });
+    tempCtx = new AudioCtx();
     for (let i = 0; i < story.scenes.length; i++) {
       const audioUrl = story.scenes[i].audioUrl;
       if (!audioUrl) continue;
       try {
-        const resp = await fetch(audioUrl);
-        const arr = await resp.arrayBuffer();
-        results[i] = await tempCtx.decodeAudioData(arr);
+        let arr: ArrayBuffer | null = null;
+        if (audioUrl.startsWith("data:")) {
+          arr = dataUrlToArrayBuffer(audioUrl);
+        } else {
+          const resp = await fetch(audioUrl);
+          arr = await resp.arrayBuffer();
+        }
+        if (!arr || arr.byteLength === 0) continue;
+        // Pass a fresh slice so decodeAudioData can never fail on a detached buffer
+        results[i] = await tempCtx.decodeAudioData(arr.slice(0));
       } catch {
         results[i] = null;
       }
@@ -595,7 +602,7 @@ async function renderLullabyAudioBuffer(
 
     // Gentle background lullaby melody
     const masterGain = offline.createGain();
-    masterGain.gain.value = 0.08;
+    masterGain.gain.value = 0.065;
     masterGain.connect(offline.destination);
     const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
     let t = 0;
@@ -916,7 +923,7 @@ export async function renderStoryVideoBlob(options: {
 
   // Decode recorded narration audio first so slide timings never cut off speech
   onProgress?.(3, "Menyelaraskan durasi slide & narasi...");
-  const decodedScenes = await decodeSceneAudioBuffers(story, 48000);
+  const decodedScenes = await decodeSceneAudioBuffers(story);
   const sceneDurs = computeSynchronizedSceneDurations(
     story,
     decodedScenes.map((b) => (b ? b.duration : null)),
@@ -957,34 +964,67 @@ export async function renderStoryVideoBlob(options: {
   const stream = canvas.captureStream(fps);
   let audioCtx: AudioContext | null = null;
   try {
-    audioCtx = new AudioContext();
-    const dest = audioCtx.createMediaStreamDestination();
-    const masterGain = audioCtx.createGain();
-    masterGain.gain.value = 0.08;
-    masterGain.connect(dest);
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => undefined);
+      }
+      const dest = audioCtx.createMediaStreamDestination();
+      const masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.065;
+      masterGain.connect(dest);
 
-    const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
-    const totalSec = sceneDurs.reduce((a, b) => a + b, 0) + 2;
-    const now = audioCtx.currentTime;
-    let t = now;
-    let ni = 0;
-    while (t < now + totalSec) {
-      const osc = audioCtx.createOscillator();
-      const g = audioCtx.createGain();
-      osc.type = "triangle";
-      osc.frequency.value = notes[ni % notes.length];
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.45, t + 0.12);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
-      osc.connect(g);
-      g.connect(masterGain);
-      osc.start(t);
-      osc.stop(t + 1.2);
-      t += 1.25;
-      ni++;
+      const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
+      const totalSec = sceneDurs.reduce((a, b) => a + b, 0) + 1.5;
+      const startAt = audioCtx.currentTime + 0.05;
+      let t = startAt;
+      let ni = 0;
+      while (t < startAt + totalSec) {
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = "triangle";
+        osc.frequency.value = notes[ni % notes.length];
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.45, t + 0.12);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
+        osc.connect(g);
+        g.connect(masterGain);
+        osc.start(t);
+        osc.stop(t + 1.2);
+        t += 1.25;
+        ni++;
+      }
+
+      // Schedule every scene's recorded narration buffer at its exact slide offset
+      let cursor = startAt;
+      for (let i = 0; i < decodedScenes.length; i++) {
+        const decoded = decodedScenes[i];
+        const slotDur = sceneDurs[i] || 5;
+        if (decoded) {
+          try {
+            const src = audioCtx.createBufferSource();
+            src.buffer = decoded;
+            if (decoded.duration > slotDur - 0.15) {
+              const neededRate = decoded.duration / Math.max(0.5, slotDur - 0.15);
+              src.playbackRate.value = Math.min(1.3, neededRate);
+            }
+            const ng = audioCtx.createGain();
+            ng.gain.value = 0.95;
+            src.connect(ng);
+            ng.connect(dest);
+            src.start(cursor);
+          } catch {
+            // Skip invalid audio chunk cleanly
+          }
+        }
+        cursor += slotDur;
+      }
+
+      dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
     }
-
-    dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
   } catch {
     // Continue video-only if AudioContext blocked
   }

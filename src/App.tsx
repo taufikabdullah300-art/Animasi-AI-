@@ -399,6 +399,10 @@ export default function App() {
           story={shareModal.story}
           initialMode={shareModal.mode}
           onClose={() => setShareModal(null)}
+          onStoryUpdated={(updated) => {
+            setShareModal((prev) => (prev ? { ...prev, story: updated } : null));
+            void refreshStories();
+          }}
         />
       )}
       <OfflineIndicator />

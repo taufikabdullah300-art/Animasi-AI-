@@ -503,6 +503,151 @@ app.post("/api/ai/image", async (req, res) => {
   }
 });
 
+function sanitizeSvgMarkup(rawText: string, viewW: number, viewH: number): string {
+  const cleaned = rawText
+    .replace(/```svg/gi, "")
+    .replace(/```xml/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const match = cleaned.match(/<svg[\s\S]*?<\/svg>/i);
+  if (!match) {
+    throw new Error("Respons ilustrasi SVG tidak valid.");
+  }
+  let svg = match[0];
+
+  // Strictly remove any executable, embedded, text, or external content
+  svg = svg.replace(/<script[\s\S]*?<\/script>/gi, "");
+  svg = svg.replace(/<style[\s\S]*?<\/style>/gi, "");
+  svg = svg.replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "");
+  svg = svg.replace(/<iframe[\s\S]*?<\/iframe>/gi, "");
+  svg = svg.replace(/<text[\s\S]*?<\/text>/gi, "");
+  svg = svg.replace(/<text\b[^>]*\/>/gi, "");
+  svg = svg.replace(/<image\b[^>]*\/?>/gi, "");
+  svg = svg.replace(/<image[\s\S]*?<\/image>/gi, "");
+  svg = svg.replace(/<use\b[^>]*(?:xlink:)?href=["']https?:[^"']*["'][^>]*\/?>/gi, "");
+  svg = svg.replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, "");
+  svg = svg.replace(/\son[a-z]+\s*=\s*'[^']*'/gi, "");
+  svg = svg.replace(/\s(?:xlink:)?href\s*=\s*["']https?:[^"']*["']/gi, "");
+  svg = svg.replace(/javascript:/gi, "");
+  svg = svg.replace(/https?:\/\/(?!www\.w3\.org\/2000\/svg)[^"'\s)]+/gi, "");
+
+  // Ensure proper xmlns and viewBox on root <svg>
+  svg = svg.replace(/<svg\b([^>]*)>/i, (_whole, attrs: string) => {
+    let nextAttrs = attrs;
+    if (!/\bxmlns\s*=/i.test(nextAttrs)) {
+      nextAttrs += ' xmlns="http://www.w3.org/2000/svg"';
+    }
+    if (!/\bviewBox\s*=/i.test(nextAttrs)) {
+      nextAttrs += ` viewBox="0 0 ${viewW} ${viewH}"`;
+    }
+    nextAttrs = nextAttrs.replace(/\bwidth\s*=\s*["'][^"']*["']/gi, "");
+    nextAttrs = nextAttrs.replace(/\bheight\s*=\s*["'][^"']*["']/gi, "");
+    return `<svg${nextAttrs} width="${viewW}" height="${viewH}" preserveAspectRatio="xMidYMid slice">`;
+  });
+
+  return svg;
+}
+
+app.post("/api/ai/scene-svg", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "API_KEY_INVALID",
+        message: "Kunci Gemini API belum diatur di server (Settings > Secrets).",
+      });
+      return;
+    }
+
+    const {
+      title,
+      mainCharacter,
+      characterAppearance,
+      scenePrompt,
+      narration,
+      role,
+      sceneNumber,
+      totalScenes,
+      artStyle,
+      aspectRatio,
+      effectType,
+    } = req.body ?? {};
+
+    const ratio = ["16:9", "9:16", "1:1"].includes(aspectRatio) ? aspectRatio : "16:9";
+    const viewW = ratio === "9:16" ? 720 : ratio === "1:1" ? 960 : 1280;
+    const viewH = ratio === "9:16" ? 1280 : ratio === "1:1" ? 960 : 720;
+
+    const styleNotes =
+      artStyle === "Buku Cerita"
+        ? "warm classic illustrated watercolor children's picture book look, soft layered gradients, gentle rounded shapes, cozy earthy & golden tones"
+        : artStyle === "3D Lucu"
+        ? "cute stylized 3D animated children's film look using rich radial gradients, glossy specular highlights, soft drop shadows, rounded friendly proportions"
+        : "vibrant clean 2D cartoon children's storybook look, crisp dark outlines (stroke #2B1F16 stroke-width 3-5), cheerful bright colors, expressive cute faces";
+
+    const promptText = [
+      `Create a rich, adorable, professional children's storybook SVG illustration matching this EXACT story scene.`,
+      `Output ONLY raw valid <svg viewBox="0 0 ${viewW} ${viewH}" xmlns="http://www.w3.org/2000/svg">...</svg> code. No markdown, no explanations.`,
+      `Story title: "${String(title ?? "").trim().slice(0, 140)}"`,
+      `Main character: "${String(mainCharacter ?? "").trim().slice(0, 120)}"`,
+      `Consistent character design: "${String(characterAppearance ?? mainCharacter ?? "").trim().slice(0, 260)}"`,
+      `Scene ${Number(sceneNumber) || 1} of ${Number(totalScenes) || 6} (${String(role ?? "").trim()})`,
+      `Scene action to depict CLEARLY: "${String(scenePrompt ?? "").trim().slice(0, 420)}"`,
+      `Narration context (Indonesian): "${String(narration ?? "").trim().slice(0, 300)}"`,
+      `Mood/effect hint: "${String(effectType ?? "none")}"`,
+      `Visual style: ${styleNotes}`,
+      `COMPOSITION RULES:`,
+      `- Canvas MUST be viewBox="0 0 ${viewW} ${viewH}" (${ratio} aspect ratio).`,
+      `- Draw a FULL scenic background (gradient sky, sun or crescent moon, clouds/stars, distant mountains/hills, trees/bushes/village/jungle/room matching the story, foreground path/grass).`,
+      `- Draw the EXACT main character LARGE, cute, expressive, centered in the middle safe zone (y between 22% and 70% so subtitles never cover the character).`,
+      `- Show the character performing the EXACT action of this scene (for example: if the story is about a tiger walking, draw an orange striped tiger with cute ears, whiskers, tail, and legs in a walking pose on a jungle path; if a robot planting trees, draw a cute blue robot holding a sapling next to dirt/trees; if a boy sharing cake, draw the boy smiling offering a cake slice to a friend).`,
+      `- Change pose, camera framing, background elements, and lighting from scene to scene (morning → adventure → sunset/night if appropriate).`,
+      `- Use <defs> with <linearGradient> and <radialGradient> for depth and warmth.`,
+      `- STRICTLY NO <text> elements, NO speech bubbles, NO watermarks, NO <script>, NO <image>, NO <foreignObject>, NO external URLs.`,
+      `- Aim for 45 to 110 clean SVG shapes/paths so it looks vivid and detailed.`,
+    ].join("\n");
+
+    let interaction;
+    const models = ["gemini-helium", "gemini-3.5-flash-lite"];
+    let lastErr: unknown = null;
+    for (let mIdx = 0; mIdx < models.length; mIdx++) {
+      try {
+        interaction = await ai.interactions.create({
+          model: models[mIdx],
+          input: promptText,
+          system_instruction:
+            "You are a master children's book illustrator who draws charming, detailed, child-safe vector SVG illustrations. Always output ONLY valid standalone <svg>...</svg> markup with zero text labels and zero external links.",
+          store: false,
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (
+          mIdx < models.length - 1 &&
+          (msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted"))
+        ) {
+          await new Promise((r) => setTimeout(r, 1100));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!interaction?.output_text) {
+      throw lastErr || new Error("AI tidak mengembalikan ilustrasi SVG.");
+    }
+
+    const svg = sanitizeSvgMarkup(interaction.output_text, viewW, viewH);
+    res.json({
+      svg,
+      width: viewW,
+      height: viewH,
+    });
+  } catch (err) {
+    const mapped = mapGeminiError(err, "ilustrasi cerita");
+    res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
+  }
+});
+
 app.post("/api/ai/tts", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -520,35 +665,56 @@ app.post("/api/ai/tts", async (req, res) => {
       return;
     }
 
-    const interaction = await audioAi.interactions.create({
-      model: "gemini-3.8-flash-lite-tts",
-      input: [
-        {
-          type: "text",
-          text: cleanText,
-          annotations: [
+    let interaction;
+    let lastTtsErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        interaction = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-lite-tts",
+          input: [
             {
-              type: "speech_metadata",
-              style: "Warm, gentle, clear Indonesian children's storybook narrator, slow friendly pace",
+              type: "text",
+              text: cleanText,
+              annotations: [
+                {
+                  type: "speech_metadata",
+                  style: "Warm, gentle, clear Indonesian children's storybook narrator, slow friendly pace",
+                },
+              ],
             },
           ],
-        },
-      ],
-      response_format: { type: "audio" },
-      generation_config: {
-        speech_config: [
-          {
-            language: "id-ID",
-            voice: "Kore",
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [
+              {
+                language: "id-ID",
+                voice: "Kore",
+              },
+            ],
           },
-        ],
-      },
-      store: false,
-    });
+          store: false,
+        });
+        break;
+      } catch (err) {
+        lastTtsErr = err;
+        const raw = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const transient =
+          raw.includes("429") ||
+          raw.includes("quota") ||
+          raw.includes("resource_exhausted") ||
+          raw.includes("503") ||
+          raw.includes("500");
+        if (attempt === 0 && transient) {
+          await new Promise((r) => setTimeout(r, 1800));
+          continue;
+        }
+        throw err;
+      }
+    }
 
-    const audio = interaction.output_audio;
+    const audio = interaction?.output_audio;
     if (!audio?.data) {
-      throw new Error("AI tidak mengembalikan audio narator.");
+      throw lastTtsErr || new Error("AI tidak mengembalikan audio narator.");
     }
 
     res.json({
@@ -557,7 +723,7 @@ app.post("/api/ai/tts", async (req, res) => {
       dataUrl: `data:audio/wav;base64,${audio.data}`,
     });
   } catch (err) {
-    const mapped = mapGeminiError(err);
+    const mapped = mapGeminiError(err, "suara narator");
     res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
   }
 });

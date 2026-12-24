@@ -108,26 +108,59 @@ export function StoryPlayerModal({
     }
     if (!isPlaying || isEnded || isMuted || !currentScene) return;
 
+    let cancelled = false;
+    let speakTimer: number | null = null;
+
+    const speakFallback = (text: string) => {
+      if (cancelled || !("speechSynthesis" in window) || !text) return;
+      // Android WebView/Chrome silently drops speak() called in the same tick as cancel()
+      speakTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = "id-ID";
+        utter.rate = 0.88; // clear and slow for children
+        utter.pitch = 1.04;
+        const voices = window.speechSynthesis.getVoices();
+        const idVoice = voices.find((v) => v.lang.toLowerCase().startsWith("id"));
+        if (idVoice) utter.voice = idVoice;
+        window.speechSynthesis.speak(utter);
+      }, 100);
+    };
+
     const text = currentScene.narration;
     if (currentScene.audioUrl) {
       const a = new Audio(currentScene.audioUrl);
       a.volume = 1;
+      a.onended = () => {
+        if (audioElRef.current === a) {
+          audioElRef.current = null;
+        }
+      };
+      a.onerror = () => {
+        if (audioElRef.current === a) {
+          audioElRef.current = null;
+        }
+        speakFallback(text);
+      };
       audioElRef.current = a;
-      a.play().catch(() => undefined);
-    } else if ("speechSynthesis" in window && text) {
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = "id-ID";
-      utter.rate = 0.88; // clear and slow for children
-      utter.pitch = 1.04;
-      const voices = window.speechSynthesis.getVoices();
-      const idVoice = voices.find((v) => v.lang.toLowerCase().startsWith("id"));
-      if (idVoice) utter.voice = idVoice;
-      window.speechSynthesis.speak(utter);
+      a.play().catch(() => {
+        if (audioElRef.current === a) {
+          audioElRef.current = null;
+        }
+        speakFallback(text);
+      });
+    } else {
+      speakFallback(text);
     }
 
     return () => {
+      cancelled = true;
+      if (speakTimer !== null) clearTimeout(speakTimer);
       window.speechSynthesis?.cancel();
-      audioElRef.current?.pause();
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        audioElRef.current = null;
+      }
     };
   }, [sceneIdx, isPlaying, isEnded, isMuted, currentScene]);
 

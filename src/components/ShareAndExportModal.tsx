@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -8,6 +8,7 @@ import {
   FolderDown,
   Image as ImageIcon,
   Share2,
+  Sparkles,
   X,
 } from "lucide-react";
 import { ExportAspect, ExportQuality, StoryItem } from "../types";
@@ -20,23 +21,36 @@ import {
   triggerDownload,
 } from "../lib/exporter";
 import {
+  APP_ICON_URL,
   formatDurationLabel,
   getPlatformPreset,
   getResolutionLabel,
 } from "../lib/constants";
 import { isNativeAndroid, nativeSaveFile, nativeShareContent } from "../lib/nativeBridge";
+import { saveStory } from "../lib/storage";
+import {
+  fillMissingStoryNarration,
+  getStoryApiBase,
+  regenerateStorySvgIllustrations,
+} from "../lib/storyMedia";
 
 interface ShareAndExportModalProps {
   story: StoryItem;
   initialMode?: "share" | "export";
   onClose: () => void;
+  onStoryUpdated?: (story: StoryItem) => void;
 }
 
 export function ShareAndExportModal({
   story,
   initialMode = "share",
   onClose,
+  onStoryUpdated,
 }: ShareAndExportModalProps) {
+  const [activeStory, setActiveStory] = useState<StoryItem>(story);
+  useEffect(() => {
+    setActiveStory(story);
+  }, [story]);
   const [mode, setMode] = useState<"share" | "export">(initialMode);
   const [caption, setCaption] = useState(
     `${story.title}\n\nPesan moral: ${story.moralMessage}\n\nDibuat dengan Dongeng Animasi AI.`
@@ -73,6 +87,16 @@ export function ShareAndExportModal({
   const estimatedMb = estimateVideoSizeMb(effectiveDurationSec, quality, aspect);
   const resLabel = getResolutionLabel(quality, aspect);
 
+  const needsStoryArtUpgrade =
+    !activeStory.isSample &&
+    activeStory.imageSourceMode !== "story_svg" &&
+    activeStory.imageSourceMode !== "ai" &&
+    activeStory.characterSheetUrl === APP_ICON_URL;
+
+  const missingAudioCount = activeStory.scenes.filter(
+    (sc) => !sc.audioUrl && sc.narration?.trim()
+  ).length;
+
   const getOrRenderVideo = async (
     signal: AbortSignal
   ): Promise<{
@@ -82,13 +106,45 @@ export function ShareAndExportModal({
     durationSec: number;
     sceneDurs: number[];
   }> => {
-    const maxDur = fitTo30Sec && story.durationSec > 30 ? 30 : undefined;
-    const cacheKey = `${story.id}_${quality}_${aspect}_${maxDur || "full"}`;
+    let workingStory = activeStory;
+
+    // Auto-fill missing narration audio for slide 2+ (including previously saved stories!)
+    if (
+      navigator.onLine &&
+      workingStory.scenes.some((sc) => !sc.audioUrl && sc.narration?.trim())
+    ) {
+      setRenderPercent(2);
+      setRenderLabel("Memeriksa & melengkapi suara narator semua adegan...");
+      const filled = await fillMissingStoryNarration(
+        getStoryApiBase(),
+        workingStory,
+        (pct, lbl) => {
+          setRenderPercent(Math.max(2, Math.round(pct * 0.14)));
+          setRenderLabel(lbl);
+        },
+        () => signal.aborted
+      );
+      if (signal.aborted) {
+        throw new Error("Render dibatalkan oleh pengguna.");
+      }
+      if (filled.filledCount > 0) {
+        workingStory = filled.story;
+        setActiveStory(workingStory);
+        await saveStory(workingStory);
+        onStoryUpdated?.(workingStory);
+        videoCacheRef.current = null;
+      }
+    }
+
+    const maxDur = fitTo30Sec && workingStory.durationSec > 30 ? 30 : undefined;
+    const cacheKey = `${workingStory.id}_${quality}_${aspect}_${maxDur || "full"}_${
+      workingStory.scenes.filter((s) => Boolean(s.audioUrl)).length
+    }_${workingStory.imageSourceMode || ""}`;
     if (videoCacheRef.current?.key === cacheKey) {
       return videoCacheRef.current.result;
     }
     const video = await renderStoryVideoBlob({
-      story,
+      story: workingStory,
       quality,
       aspect,
       maxTotalDurationSec: maxDur,
@@ -102,6 +158,49 @@ export function ShareAndExportModal({
     return video;
   };
 
+  const handleUpgradeStoryArt = async () => {
+    if (!navigator.onLine) {
+      setStatusNote("Sambungkan internet terlebih dahulu untuk membuat gambar AI sesuai cerita.");
+      return;
+    }
+    setStatusNote("");
+    setIsRendering(true);
+    setRenderPercent(5);
+    setRenderLabel("Membuat ilustrasi AI sesuai tokoh & alur cerita...");
+    const ac = new AbortController();
+    abortRef.current = ac;
+    try {
+      const upgraded = await regenerateStorySvgIllustrations(
+        getStoryApiBase(),
+        activeStory,
+        aspect,
+        (pct, lbl) => {
+          setRenderPercent(pct);
+          setRenderLabel(lbl);
+        },
+        () => ac.signal.aborted
+      );
+      if (ac.signal.aborted) {
+        setStatusNote("Pembaruan ilustrasi dibatalkan.");
+        return;
+      }
+      setActiveStory(upgraded.story);
+      await saveStory(upgraded.story);
+      onStoryUpdated?.(upgraded.story);
+      videoCacheRef.current = null;
+      setStatusNote(
+        upgraded.generatedCount > 0
+          ? `Berhasil mengganti ${upgraded.generatedCount} adegan dengan ilustrasi AI sesuai cerita!`
+          : "Server ilustrasi sedang sibuk. Coba lagi sebentar."
+      );
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : "Gagal memperbarui ilustrasi.");
+    } finally {
+      setIsRendering(false);
+      abortRef.current = null;
+    }
+  };
+
   const copyText = async (txt: string, label: string) => {
     try {
       await navigator.clipboard.writeText(txt);
@@ -113,10 +212,10 @@ export function ShareAndExportModal({
 
   const handleDownloadSelected = async () => {
     setStatusNote("");
-    const folder = story.folderName || sanitizeFolderName(story.title);
+    const folder = activeStory.folderName || sanitizeFolderName(activeStory.title);
     if (shareItemType === "pdf") {
       setStatusNote("Menyiapkan file buku cerita PDF...");
-      const pdf = await generatePdfBlob(story);
+      const pdf = await generatePdfBlob(activeStory);
       if (isNativeAndroid()) {
         await nativeSaveFile(folder, "cerita.pdf", pdf, "application/pdf");
         setStatusNote(`File PDF tersimpan di folder ${folder}.`);
@@ -127,7 +226,7 @@ export function ShareAndExportModal({
       return;
     }
     if (shareItemType === "cover") {
-      const res = await fetch(story.coverUrl);
+      const res = await fetch(activeStory.coverUrl);
       const blob = await res.blob();
       if (isNativeAndroid()) {
         await nativeSaveFile(folder, "sampul.jpg", blob, "image/jpeg");
@@ -143,9 +242,9 @@ export function ShareAndExportModal({
 
   const handlePlatformShare = async (platform: string) => {
     setStatusNote("");
-    const shareTitle = platform === "YouTube" ? ytTitle : story.title;
+    const shareTitle = platform === "YouTube" ? ytTitle : activeStory.title;
     const shareText = platform === "YouTube" ? `${ytTitle}\n\n${ytDesc}` : caption;
-    const folder = story.folderName || sanitizeFolderName(story.title);
+    const folder = activeStory.folderName || sanitizeFolderName(activeStory.title);
 
     if (isNativeAndroid()) {
       try {
@@ -155,12 +254,12 @@ export function ShareAndExportModal({
 
         if (shareItemType === "pdf") {
           setStatusNote(`Menyiapkan PDF untuk ${platform}...`);
-          blob = await generatePdfBlob(story);
+          blob = await generatePdfBlob(activeStory);
           fileName = `${folder}.pdf`;
           mimeType = "application/pdf";
         } else if (shareItemType === "cover") {
           setStatusNote(`Menyiapkan sampul untuk ${platform}...`);
-          const res = await fetch(story.coverUrl);
+          const res = await fetch(activeStory.coverUrl);
           blob = await res.blob();
           fileName = `${folder}.jpg`;
           mimeType = "image/jpeg";
@@ -229,12 +328,12 @@ export function ShareAndExportModal({
 
     try {
       const video = await getOrRenderVideo(ac.signal);
-      const folder = story.folderName || sanitizeFolderName(story.title);
+      const folder = activeStory.folderName || sanitizeFolderName(activeStory.title);
       const baseName = `${folder}_${aspect.replace(":", "x")}_${quality}`;
 
       if (saveFullFolderZip) {
         const resultMsg = await exportStoryFolderZip({
-          story,
+          story: activeStory,
           videoBlob: video.blob,
           videoExt: video.ext,
           sceneDurs: video.sceneDurs,
@@ -350,6 +449,31 @@ export function ShareAndExportModal({
 
         {mode === "share" ? (
           <div className="space-y-5">
+            {(needsStoryArtUpgrade || missingAudioCount > 0) && !isRendering && (
+              <div className="space-y-2 rounded-[14px] bg-[#6C4CF1]/8 p-3.5 border border-[#6C4CF1]/20">
+                {needsStoryArtUpgrade && (
+                  <>
+                    <p className="text-[13px] text-[#33261A]">
+                      Cerita ini masih memakai gambar contoh Miko. Ganti agar semua adegan cocok dengan cerita <strong>{activeStory.mainCharacter}</strong>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleUpgradeStoryArt}
+                      className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
+                    >
+                      <Sparkles className="h-4 w-4" />
+                      <span>Ganti ke Ilustrasi AI Sesuai Cerita</span>
+                    </button>
+                  </>
+                )}
+                {missingAudioCount > 0 && (
+                  <p className="text-[12px] font-semibold text-[#5C4B3B]">
+                    {missingAudioCount} adegan belum punya rekaman suara — otomatis dilengkapi saat menyimpan Video MP4.
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Pilih isi */}
             <div>
               <p className="mb-2 text-[14px] font-bold text-[#33261A]">Pilih file yang ingin dibagikan</p>
@@ -428,7 +552,7 @@ export function ShareAndExportModal({
               <p className="text-[14px] font-bold text-[#33261A]">Siap Upload ke YouTube</p>
               <div className="flex gap-3">
                 <img
-                  src={story.coverUrl}
+                  src={activeStory.coverUrl}
                   alt="Thumbnail YouTube"
                   className="h-20 w-32 shrink-0 rounded-[10px] object-cover"
                   referrerPolicy="no-referrer"

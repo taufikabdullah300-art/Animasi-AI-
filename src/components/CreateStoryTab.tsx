@@ -15,6 +15,7 @@ import {
   ArtStyle,
   FolderSettings,
   GenerationCheckpoint,
+  ImageSourceMode,
   SceneItem,
   StoryFormDraft,
   StoryItem,
@@ -33,12 +34,16 @@ import {
 import { sanitizeFolderName } from "../lib/exporter";
 import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
+import {
+  SERVER_URL_KEY,
+  fetchSceneSvgAsImage,
+  fillMissingStoryNarration,
+  getStoryApiBase,
+} from "../lib/storyMedia";
 
-const SERVER_URL_KEY = "dongeng_ai_server_url_v1";
-const IMAGE_SOURCE_KEY = "dongeng_ai_image_source_v1";
-const DEFAULT_PUBLISHED_URL = "https://dongeng-animasi-ai.ai.studio";
+const IMAGE_SOURCE_KEY = "dongeng_ai_image_source_v2";
 
-type ImageSource = "builtin" | "ai";
+type ImageSource = ImageSourceMode;
 
 const BUILTIN_ART_POOL = [
   MIKO_IMAGES.scene1,
@@ -72,11 +77,11 @@ function applyBuiltInArtToScenes(scenes: SceneItem[]): SceneItem[] {
 function getSavedImageSource(): ImageSource {
   try {
     const saved = localStorage.getItem(IMAGE_SOURCE_KEY);
-    if (saved === "ai" || saved === "builtin") return saved;
+    if (saved === "story_svg" || saved === "ai" || saved === "builtin") return saved;
   } catch {
     // ignore
   }
-  return "builtin";
+  return "story_svg";
 }
 
 function isBillingOrQuotaError(message: string): boolean {
@@ -87,17 +92,7 @@ function isConnectionError(message: string): boolean {
   return /belum terhubung|failed to fetch|network|cors|tidak dapat menjangkau/i.test(message);
 }
 
-function getApiBase(): string {
-  try {
-    const saved = localStorage.getItem(SERVER_URL_KEY)?.trim();
-    if (saved) return saved.replace(/\/$/, "");
-  } catch {
-    // ignore
-  }
-  const envUrl = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/$/, "");
-  if (envUrl) return envUrl;
-  return isNativeAndroid() ? DEFAULT_PUBLISHED_URL : "";
-}
+const getApiBase = getStoryApiBase;
 
 interface CreateStoryTabProps {
   initialDraft: StoryFormDraft | null;
@@ -222,6 +217,7 @@ export function CreateStoryTab({
       folderLocation: folderSettings.activeFolderPath,
       estimatedSizeMb: currentPlan.estimatedSizeMb,
       isFavorite: false,
+      imageSourceMode: "builtin",
       targetPlatform: activeForm.targetPlatform || "wa_status",
       targetAspect: activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect,
     };
@@ -232,7 +228,7 @@ export function CreateStoryTab({
     setErrorBanner("");
     setStage(6);
     setPercent(100);
-    setStatusMessage("Cerita selesai disimpan dengan ilustrasi bawaan (gratis)!");
+    setStatusMessage("Cerita selesai disimpan dengan ilustrasi contoh Miko!");
     setFinishedStory(newStory);
     onStoryCreated(newStory);
   };
@@ -401,18 +397,66 @@ export function CreateStoryTab({
 
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
-      // STAGE 3 & 4: Either free built-in illustrations or AI-generated images
+      const activeAspect =
+        activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect;
+      let usedSvgFallback = false;
+
+      // STAGE 3 & 4: Story-matched free AI SVG illustrations, paid AI raster images, or Miko sample
       if (activeImageSource === "builtin") {
-        updateProgress(3, 42, "Menyiapkan ilustrasi dongeng bawaan (gratis)...");
+        updateProgress(3, 42, "Menyiapkan ilustrasi contoh Miko...");
         characterSheetUrl = characterSheetUrl || APP_ICON_URL;
         await new Promise((r) => setTimeout(r, 200));
 
-        updateProgress(4, 68, `Memasang ilustrasi bawaan ke ${scenes.length} adegan...`);
+        updateProgress(4, 68, `Memasang ilustrasi contoh ke ${scenes.length} adegan...`);
         scenes = applyBuiltInArtToScenes(scenes);
         coverUrl = coverUrl || scenes[0]?.imageUrl || APP_ICON_URL;
         await new Promise((r) => setTimeout(r, 200));
+      } else if (activeImageSource === "story_svg") {
+        updateProgress(3, 30, `Menyiapkan desain visual ${activeForm.mainCharacter} (${activeAspect})...`);
+        const apiBase = getApiBase();
+        const totalScenes = scenes.length;
+        for (let i = 0; i < totalScenes; i++) {
+          if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+          if (!scenes[i].imageUrl) {
+            const pct = 32 + Math.round(((i + 1) / Math.max(1, totalScenes)) * 44);
+            updateProgress(
+              4,
+              pct,
+              `AI menggambar adegan ${i + 1} dari ${totalScenes} (${activeAspect})...`
+            );
+            if (i > 0) {
+              await new Promise((r) => setTimeout(r, 700));
+            }
+            const svgRes = await fetchSceneSvgAsImage(
+              apiBase,
+              {
+                title: activeForm.title,
+                mainCharacter: activeForm.mainCharacter,
+                characterAppearance: currentMeta.characterAppearance,
+                scenePrompt: scenes[i].imagePrompt,
+                narration: scenes[i].narration,
+                role: scenes[i].role,
+                sceneNumber: scenes[i].sceneNumber,
+                totalScenes,
+                artStyle: activeForm.artStyle,
+                effectType: scenes[i].effectType,
+              },
+              activeAspect,
+              1
+            );
+            if (svgRes.usedFallback) usedSvgFallback = true;
+            scenes[i] = {
+              ...scenes[i],
+              imageUrl: svgRes.dataUrl,
+              imageObjectPosition: "50% 45%",
+              imageScale: 1.0,
+            };
+          }
+        }
+        coverUrl = scenes[0]?.imageUrl || coverUrl || APP_ICON_URL;
+        characterSheetUrl = coverUrl;
       } else {
-        // STAGE 3: Generate 1 character reference image
+        // STAGE 3: Generate 1 character reference image (paid raster image model)
         if (!characterSheetUrl) {
           updateProgress(3, 32, "AI sedang membuat 1 gambar acuan karakter utama...");
           const refImg = await fetchImageWithRetry(
@@ -441,7 +485,7 @@ export function CreateStoryTab({
             const imgRes = await fetchImageWithRetry(
               {
                 prompt: scenes[i].imagePrompt,
-                aspectRatio: "16:9",
+                aspectRatio: activeAspect,
                 referenceImageBase64: characterSheetBase64 || undefined,
                 referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
                 artStyle: activeForm.artStyle,
@@ -457,7 +501,7 @@ export function CreateStoryTab({
           const coverRes = await fetchImageWithRetry(
             {
               prompt: `Book cover illustration for children's story "${activeForm.title}". ${currentMeta.characterAppearance}. Joyful, inviting composition.`,
-              aspectRatio: "16:9",
+              aspectRatio: activeAspect,
               referenceImageBase64: characterSheetBase64 || undefined,
               referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
               artStyle: activeForm.artStyle,
@@ -470,38 +514,42 @@ export function CreateStoryTab({
 
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
-      // STAGE 5: Indonesian voice narrator per scene (Gemini TTS with graceful fallback to browser speech)
-      updateProgress(5, 84, "Membuat suara narator Bahasa Indonesia dan subtitle...");
-      const maxTtsScenes = Math.min(scenes.length, 6);
-      for (let i = 0; i < maxTtsScenes; i++) {
-        if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
-        if (!scenes[i].audioUrl && scenes[i].narration) {
-          updateProgress(
-            5,
-            84 + Math.round(((i + 1) / maxTtsScenes) * 10),
-            `Membuat suara narator adegan ${i + 1} dari ${scenes.length}...`
-          );
-          try {
-            const ttsRes = await fetch(`${getApiBase()}/api/ai/tts`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ text: scenes[i].narration }),
-            });
-            if (ttsRes.ok) {
-              const ttsData = await ttsRes.json();
-              if (ttsData?.dataUrl) {
-                scenes[i] = { ...scenes[i], audioUrl: ttsData.dataUrl };
-              }
-            } else if (ttsRes.status === 403 || ttsRes.status === 429) {
-              // Stop calling TTS repeatedly when quota/billing is unavailable; browser SpeechSynthesis handles id-ID
-              break;
-            }
-          } catch {
-            // Player smoothly falls back to Indonesian Web SpeechSynthesis if TTS unavailable
-            break;
-          }
-        }
-      }
+      // STAGE 5: Indonesian voice narrator for ALL scenes (paced with retry backoff so slide 2+ never drops!)
+      updateProgress(5, 78, "Membuat suara narator Bahasa Indonesia untuk semua adegan...");
+      const tempStoryForTts: StoryItem = {
+        id: jobId,
+        title: activeForm.title.trim(),
+        mainCharacter: activeForm.mainCharacter.trim(),
+        characterAppearance: currentMeta.characterAppearance,
+        ageGroup: activeForm.ageGroup,
+        durationSec: activeForm.durationSec,
+        sceneDurationSec: currentMeta.sceneDurationSec,
+        artStyle: activeForm.artStyle,
+        moralMessage: currentMeta.moralMessage,
+        youtubeDescription: currentMeta.youtubeDescription,
+        wordCount: currentMeta.wordCount,
+        coverUrl: coverUrl || scenes[0]?.imageUrl || APP_ICON_URL,
+        characterSheetUrl: characterSheetUrl || undefined,
+        scenes,
+        createdAt: new Date().toISOString(),
+        folderName: "",
+        folderLocation: folderSettings.activeFolderPath,
+        estimatedSizeMb: currentPlan.estimatedSizeMb,
+        isFavorite: false,
+        imageSourceMode: activeImageSource,
+        targetPlatform: activeForm.targetPlatform || "wa_status",
+        targetAspect: activeAspect,
+      };
+      const ttsResult = await fillMissingStoryNarration(
+        getApiBase(),
+        tempStoryForTts,
+        (pct, lbl) => {
+          updateProgress(5, 78 + Math.round((pct / 100) * 18), lbl);
+        },
+        () => cancelRef.current
+      );
+      scenes = ttsResult.story.scenes;
+      if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
       // STAGE 6: Finalize and save locally to IndexedDB
       updateProgress(6, 98, "Menyimpan cerita, adegan, gambar, dan subtitle ke perangkat...");
@@ -527,8 +575,9 @@ export function CreateStoryTab({
         folderLocation: folderSettings.activeFolderPath,
         estimatedSizeMb: currentPlan.estimatedSizeMb,
         isFavorite: false,
+        imageSourceMode: activeImageSource,
         targetPlatform: activeForm.targetPlatform || "wa_status",
-        targetAspect: activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect,
+        targetAspect: activeAspect,
       };
 
       await saveStory(newStory);
@@ -537,8 +586,12 @@ export function CreateStoryTab({
       setStage(6);
       setPercent(100);
       setStatusMessage(
-        activeImageSource === "builtin"
-          ? "Cerita AI selesai disimpan dengan ilustrasi bawaan (gratis)!"
+        activeImageSource === "story_svg"
+          ? usedSvgFallback
+            ? "Dongeng animasi siap disimpan! Sebagian adegan memakai latar langit sementara."
+            : "Dongeng animasi dengan ilustrasi AI sesuai cerita dan suara narator siap disimpan sebagai MP4!"
+          : activeImageSource === "builtin"
+          ? "Cerita selesai disimpan dengan ilustrasi contoh Miko!"
           : "Dongeng animasi siap diputar dan disimpan sebagai video MP4!"
       );
       setFinishedStory(newStory);
@@ -563,9 +616,18 @@ export function CreateStoryTab({
         ? [
             { num: 1, title: "AI menulis cerita anak" },
             { num: 2, title: "Memecah cerita menjadi adegan" },
-            { num: 3, title: "Menyiapkan acuan ilustrasi bawaan (gratis)" },
-            { num: 4, title: "Memasang ilustrasi bawaan & sampul" },
-            { num: 5, title: "Membuat suara narator & subtitle" },
+            { num: 3, title: "Menyiapkan ilustrasi contoh Miko" },
+            { num: 4, title: "Memasang ilustrasi & sampul" },
+            { num: 5, title: "Membuat suara narator semua adegan" },
+            { num: 6, title: "Menyimpan paket animasi & folder cerita" },
+          ]
+        : imageSource === "story_svg"
+        ? [
+            { num: 1, title: "AI menulis cerita anak" },
+            { num: 2, title: "Memecah cerita menjadi adegan" },
+            { num: 3, title: "Menyiapkan desain karakter sesuai cerita" },
+            { num: 4, title: "AI menggambar tiap adegan sesuai cerita (gratis)" },
+            { num: 5, title: "Membuat suara narator semua adegan" },
             { num: 6, title: "Menyimpan paket animasi & folder cerita" },
           ]
         : PIPELINE_STAGES;
@@ -618,24 +680,36 @@ export function CreateStoryTab({
                   </p>
                   <p>
                     {hasScriptReady && isBillingOrQuotaError(errorBanner)
-                      ? "Gambar AI memerlukan API berbayar. Kamu bisa langsung menyelesaikan cerita ini dengan ilustrasi bawaan (gratis)."
+                      ? "Lukisan AI berbayar membutuhkan Billing. Lanjutkan dengan Ilustrasi AI sesuai cerita (gratis) agar tiap adegan cocok dengan tokoh ceritamu."
                       : errorBanner}
                   </p>
                 </div>
               </div>
 
               {hasScriptReady && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleSelectImageSource("builtin");
-                    void handleFinishWithBuiltInArt(checkpoint);
-                  }}
-                  className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[15px] font-bold text-white shadow-sm hover:bg-[#5436D6]"
-                >
-                  <Sparkles className="h-5 w-5" />
-                  <span>Selesaikan dengan Ilustrasi Bawaan (Gratis)</span>
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSelectImageSource("story_svg");
+                      void runPipeline(checkpoint, "story_svg");
+                    }}
+                    className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[15px] font-bold text-white shadow-sm hover:bg-[#5436D6]"
+                  >
+                    <Sparkles className="h-5 w-5" />
+                    <span>Selesaikan dengan Ilustrasi AI (Gratis)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSelectImageSource("builtin");
+                      void handleFinishWithBuiltInArt(checkpoint);
+                    }}
+                    className="w-full py-1 text-center text-[13px] font-bold text-amber-900/80 underline underline-offset-2"
+                  >
+                    Atau pakai gambar contoh Miko saja
+                  </button>
+                </div>
               )}
 
               {(isNativeAndroid() || !getApiBase()) && (
@@ -725,7 +799,7 @@ export function CreateStoryTab({
                   onClick={() =>
                     runPipeline(
                       checkpoint,
-                      hasScriptReady && isBillingOrQuotaError(errorBanner) ? "builtin" : undefined
+                      hasScriptReady && isBillingOrQuotaError(errorBanner) ? "story_svg" : undefined
                     )
                   }
                   className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
@@ -756,7 +830,11 @@ export function CreateStoryTab({
   }
 
   if (finishedStory) {
-    const usedBuiltInArt = finishedStory.characterSheetUrl === APP_ICON_URL;
+    const usedBuiltInArt =
+      finishedStory.imageSourceMode === "builtin" ||
+      finishedStory.characterSheetUrl === APP_ICON_URL;
+    const usedStorySvg = finishedStory.imageSourceMode === "story_svg";
+    const narratedCount = finishedStory.scenes.filter((sc) => Boolean(sc.audioUrl)).length;
     return (
       <div className="mx-auto max-w-2xl rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10 text-center space-y-5">
         <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
@@ -769,15 +847,17 @@ export function CreateStoryTab({
         </div>
         <div>
           <p className="text-[13px] font-bold text-[#6C4CF1]">
-            {usedBuiltInArt
-              ? "Naskah AI · Ilustrasi Bawaan (Gratis)"
+            {usedStorySvg
+              ? "Ilustrasi AI Sesuai Cerita (Gratis)"
+              : usedBuiltInArt
+              ? "Naskah AI · Gambar Contoh Miko"
               : "Selesai Dibuat & Tersimpan Lokal"}
           </p>
           <h2 className="mt-1 font-display text-[26px] font-bold text-[#33261A]">
             {finishedStory.title}
           </h2>
           <p className="mt-1 text-[14px] text-[#6E5D4E]">
-            {finishedStory.scenes.length} adegan · {finishedStory.wordCount} kata · {finishedStory.durationSec} detik
+            {finishedStory.scenes.length} adegan · {finishedStory.wordCount} kata · {finishedStory.durationSec} detik · {narratedCount}/{finishedStory.scenes.length} suara narator
           </p>
         </div>
 
@@ -801,6 +881,8 @@ export function CreateStoryTab({
                 durationSec: 30,
                 artStyle: "Kartun 2D",
                 moralMessage: "",
+                targetPlatform: "wa_status",
+                targetAspect: "9:16",
               });
             }}
             className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
@@ -846,7 +928,10 @@ export function CreateStoryTab({
             {checkpoint.storyMeta && checkpoint.scenes.length > 0 && (
               <button
                 type="button"
-                onClick={() => void handleFinishWithBuiltInArt(checkpoint)}
+                onClick={() => {
+                  handleSelectImageSource("story_svg");
+                  void runPipeline(checkpoint, "story_svg");
+                }}
                 className="flex min-h-[48px] items-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white"
               >
                 <Sparkles className="h-4 w-4" />
@@ -1004,34 +1089,47 @@ export function CreateStoryTab({
 
           <div className="mt-4 border-t border-[#33261A]/10 pt-3">
             <p className="mb-2 text-[14px] font-bold text-[#33261A]">Sumber gambar</p>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={() => handleSelectImageSource("builtin")}
-                className={`flex min-h-[50px] items-center justify-center rounded-[14px] px-3 text-center text-[13px] font-bold transition ${
-                  imageSource === "builtin"
+                onClick={() => handleSelectImageSource("story_svg")}
+                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
+                  imageSource === "story_svg"
                     ? "bg-[#6C4CF1] text-white shadow-xs"
                     : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
                 }`}
               >
-                Ilustrasi Bawaan (Gratis)
+                Ilustrasi AI (Gratis)
               </button>
               <button
                 type="button"
                 onClick={() => handleSelectImageSource("ai")}
-                className={`flex min-h-[50px] items-center justify-center rounded-[14px] px-3 text-center text-[13px] font-bold transition ${
+                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
                   imageSource === "ai"
                     ? "bg-[#6C4CF1] text-white shadow-xs"
                     : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
                 }`}
               >
-                Gambar AI (Butuh Billing)
+                Lukisan AI (Berbayar)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectImageSource("builtin")}
+                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
+                  imageSource === "builtin"
+                    ? "bg-[#6C4CF1] text-white shadow-xs"
+                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                }`}
+              >
+                Contoh Miko
               </button>
             </div>
             <p className="mt-1.5 text-[12px] text-[#6E5D4E]">
-              {imageSource === "builtin"
-                ? "Naskah cerita tetap dibuat AI. Gambar memakai ilustrasi bawaan aplikasi agar gratis."
-                : "Membuat gambar baru sesuai karakter. Perlu kunci Gemini berbayar (Billing aktif) di server."}
+              {imageSource === "story_svg"
+                ? "AI menggambar ilustrasi unik tiap adegan sesuai tokoh dan isi cerita (gratis, tanpa Billing)."
+                : imageSource === "ai"
+                ? "Membuat lukisan detail per adegan. Perlu kunci Gemini berbayar (Billing aktif) di server."
+                : "Memakai ilustrasi contoh kucing Miko untuk uji coba cepat."}
             </p>
           </div>
         </div>
@@ -1065,13 +1163,17 @@ export function CreateStoryTab({
             {getResolutionLabel("720p", form.targetAspect || getPlatformPreset(form.targetPlatform).aspect)}) ·{" "}
             {plan.sceneCount} adegan, sekitar {formatIndonesianNumber(plan.wordCount)} kata,{" "}
             {imageSource === "builtin"
-              ? "ilustrasi bawaan (gratis)"
-              : `${plan.aiImagesCount} gambar dibuat AI`}
+              ? "contoh Miko"
+              : imageSource === "story_svg"
+              ? `${plan.sceneCount} ilustrasi AI sesuai cerita (gratis)`
+              : `${plan.aiImagesCount} lukisan dibuat AI`}
             , video sekitar {plan.estimatedSizeMb} MB
           </div>
           <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
-            {imageSource === "builtin"
-              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Naskah & adegan dibuat AI dengan ilustrasi bawaan aplikasi.`
+            {imageSource === "story_svg"
+              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Setiap adegan digambar unik oleh AI sesuai tokoh & alur cerita.`
+              : imageSource === "builtin"
+              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Memakai gambar contoh kucing Miko.`
               : `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Termasuk 1 gambar acuan karakter & 1 sampul.`}
           </p>
         </div>
