@@ -27,6 +27,24 @@ const audioAi = new GoogleGenAI({
 const app = express();
 app.use(express.json({ limit: "25mb" }));
 
+// Allow standalone Capacitor Android APK (https://localhost) and web clients to reach /api/*
+app.use("/api", (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 interface SceneSlot {
   sceneNumber: number;
   role: string;

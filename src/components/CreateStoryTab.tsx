@@ -28,8 +28,22 @@ import {
 } from "../lib/constants";
 import { sanitizeFolderName } from "../lib/exporter";
 import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
+import { isNativeAndroid } from "../lib/nativeBridge";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+const SERVER_URL_KEY = "dongeng_ai_server_url_v1";
+const DEFAULT_PUBLISHED_URL = "https://dongeng-animasi-ai.ai.studio";
+
+function getApiBase(): string {
+  try {
+    const saved = localStorage.getItem(SERVER_URL_KEY)?.trim();
+    if (saved) return saved.replace(/\/$/, "");
+  } catch {
+    // ignore
+  }
+  const envUrl = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/$/, "");
+  if (envUrl) return envUrl;
+  return isNativeAndroid() ? DEFAULT_PUBLISHED_URL : "";
+}
 
 interface CreateStoryTabProps {
   initialDraft: StoryFormDraft | null;
@@ -77,7 +91,40 @@ export function CreateStoryTab({
   const [statusMessage, setStatusMessage] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
   const [finishedStory, setFinishedStory] = useState<StoryItem | null>(null);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
+  const [serverStatusMsg, setServerStatusMsg] = useState("");
+  const [checkingServer, setCheckingServer] = useState(false);
   const cancelRef = useRef(false);
+
+  const handleSaveAndTestServer = async () => {
+    const cleaned = serverUrlInput.trim().replace(/\/$/, "");
+    if (!cleaned.startsWith("https://")) {
+      setServerStatusMsg("Masukkan URL server yang diawali https:// (hasil tombol Publish).");
+      return;
+    }
+    setCheckingServer(true);
+    setServerStatusMsg("Memeriksa koneksi ke server AI...");
+    try {
+      const res = await fetch(`${cleaned}/api/health`);
+      const text = await res.text();
+      const data = JSON.parse(text) as { ok?: boolean; hasApiKey?: boolean };
+      if (!res.ok || !data.ok) {
+        throw new Error("Respons server tidak sesuai.");
+      }
+      localStorage.setItem(SERVER_URL_KEY, cleaned);
+      setServerStatusMsg(
+        data.hasApiKey
+          ? "Terhubung ke server AI! Tekan tombol Lanjutkan untuk membuat cerita."
+          : "Server terhubung, tetapi kunci Gemini belum diatur di panel Settings > Secrets."
+      );
+    } catch {
+      setServerStatusMsg(
+        "Belum bisa terhubung. Pastikan URL sudah di-Publish ke publik dan bisa dibuka tanpa login."
+      );
+    } finally {
+      setCheckingServer(false);
+    }
+  };
 
   useEffect(() => {
     if (initialDraft) {
@@ -101,7 +148,7 @@ export function CreateStoryTab({
     let lastErr: Error | null = null;
     for (let attempt = 0; attempt <= maxRetry; attempt++) {
       try {
-        const res = await fetch(`${API_BASE}/api/ai/image`, {
+        const res = await fetch(`${getApiBase()}/api/ai/image`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -182,7 +229,7 @@ export function CreateStoryTab({
       // STAGE 1 & 2: AI writes story + splits into scenes following exact formula
       if (!currentMeta || scenes.length === 0) {
         updateProgress(1, 10, "AI sedang menulis cerita anak yang aman dan hangat...");
-        const storyRes = await fetch(`${API_BASE}/api/ai/story`, {
+        const storyRes = await fetch(`${getApiBase()}/api/ai/story`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(activeForm),
@@ -292,7 +339,7 @@ export function CreateStoryTab({
             `Membuat suara narator adegan ${i + 1} dari ${scenes.length}...`
           );
           try {
-            const ttsRes = await fetch(`${API_BASE}/api/ai/tts`, {
+            const ttsRes = await fetch(`${getApiBase()}/api/ai/tts`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ text: scenes[i].narration }),
@@ -384,19 +431,44 @@ export function CreateStoryTab({
           <p className="mt-3 text-[15px] font-semibold text-[#33261A]">{statusMessage}</p>
 
           {errorBanner && (
-            <div className="mt-4 flex items-start gap-2.5 rounded-[14px] bg-amber-50 p-4 text-[14px] text-amber-900 border border-amber-200">
-              {navigator.onLine ? (
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-              ) : (
-                <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-              )}
-              <div className="space-y-1">
-                <p className="font-bold">Belum berhasil melanjutkan</p>
-                <p>{errorBanner}</p>
-                <p className="text-[13px] text-amber-800">
-                  Catatan: Jika kunci API gambar belum aktif berbayar, periksa panel Settings &gt; Secrets atau coba tombol Contoh Cerita Miko di Beranda.
-                </p>
+            <div className="mt-4 space-y-3 rounded-[14px] bg-amber-50 p-4 text-[14px] text-amber-900 border border-amber-200">
+              <div className="flex items-start gap-2.5">
+                {navigator.onLine ? (
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                ) : (
+                  <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                )}
+                <div className="space-y-1">
+                  <p className="font-bold">Belum berhasil melanjutkan</p>
+                  <p>{errorBanner}</p>
+                </div>
               </div>
+
+              {(isNativeAndroid() || !getApiBase()) && (
+                <div className="space-y-2 border-t border-amber-200/80 pt-3">
+                  <label className="block text-[13px] font-bold text-[#33261A]">
+                    Hubungkan ke URL Server Publik (hasil Publish)
+                  </label>
+                  <input
+                    type="url"
+                    value={serverUrlInput}
+                    onChange={(e) => setServerUrlInput(e.target.value)}
+                    placeholder="https://nama-aplikasi.run.app"
+                    className="h-[46px] w-full rounded-[12px] border border-amber-300 bg-white px-3 text-[14px] text-[#33261A] outline-none focus:border-[#6C4CF1]"
+                  />
+                  <button
+                    type="button"
+                    disabled={checkingServer}
+                    onClick={handleSaveAndTestServer}
+                    className="flex min-h-[46px] w-full items-center justify-center rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white disabled:opacity-60"
+                  >
+                    {checkingServer ? "Memeriksa..." : "Simpan & Tes Koneksi Server"}
+                  </button>
+                  {serverStatusMsg && (
+                    <p className="text-[13px] font-semibold text-[#33261A]">{serverStatusMsg}</p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

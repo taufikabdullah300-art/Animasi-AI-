@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: "Opsional: URL backend publik hasil Publish untuk fitur AI online"
+        description: "URL backend publik hasil Publish untuk fitur AI online"
         required: false
-        default: ""
+        default: "https://dongeng-animasi-ai.ai.studio"
 
 jobs:
   build-apk:
@@ -31,7 +31,7 @@ jobs:
 
       - name: Pasang dependensi web dan build
         env:
-          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.API_BASE_URL || 'https://dongeng-animasi-ai.ai.studio' }}
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
           npm run build

@@ -7,8 +7,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 }
 
-const SHARED_APP_URL =
-  "https://ais-pre-kwjoqvx3uths3zxnuzyc2y-988755227097.asia-northeast1.run.app";
+const SHARED_APP_URL = "https://dongeng-animasi-ai.ai.studio";
 
 export function PWAInstallButton() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
