@@ -185,7 +185,7 @@ export function StoryPlayerModal({
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#1B1433] text-white">
       {/* Top Player Bar */}
-      <div className="relative z-20 flex items-center justify-between gap-4 bg-gradient-to-b from-black/75 to-transparent px-4 py-3 sm:px-6">
+      <div className="relative z-20 flex items-center justify-between gap-4 bg-gradient-to-b from-black/75 to-transparent px-4 pb-3 pt-[max(env(safe-area-inset-top),12px)] sm:px-6">
         <div className="min-w-0">
           <p className="truncate font-display text-[17px] font-bold sm:text-[20px]">
             {story.title}

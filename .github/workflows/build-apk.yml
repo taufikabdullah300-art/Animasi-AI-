@@ -43,6 +43,357 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: Pasang fitur native Android (Share WA/IG/FB/YT, Folder SAF, MediaStore, Safe Screen Padding)
+        run: |
+          python3 - << 'PYEOF'
+          import os, xml.etree.ElementTree as ET
+
+          # 1. Ensure file_paths.xml includes shared/ cache dir for FileProvider
+          xml_dir = "android/app/src/main/res/xml"
+          os.makedirs(xml_dir, exist_ok=True)
+          fp_path = os.path.join(xml_dir, "file_paths.xml")
+          with open(fp_path, "w", encoding="utf-8") as f:
+              f.write("""<?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <external-path name="my_images" path="." />
+              <cache-path name="shared" path="shared/" />
+              <cache-path name="my_cache_images" path="." />
+              <files-path name="my_files" path="." />
+          </paths>
+          """)
+
+          # 2. Add <queries> for WhatsApp, Instagram, Facebook, YouTube in AndroidManifest.xml
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+          queries_block = """
+              <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.whatsapp.w4b" />
+                  <package android:name="com.instagram.android" />
+                  <package android:name="com.facebook.katana" />
+                  <package android:name="com.google.android.youtube" />
+                  <intent>
+                      <action android:name="android.intent.action.SEND" />
+                      <data android:mimeType="*/*" />
+                  </intent>
+              </queries>
+          """
+          if "<queries>" not in manifest:
+              manifest = manifest.replace("</manifest>", queries_block + "\n</manifest>")
+          if 'android:name="android.permission.WRITE_EXTERNAL_STORAGE"' not in manifest:
+              perms = """    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+          """
+              manifest = manifest.replace("<application", perms + "    <application", 1)
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(manifest)
+
+          # 3. Write enhanced MainActivity.java with WindowInsetsCompat safe padding + DongengNative bridge
+          java_path = "android/app/src/main/java/com/dongenganimasi/ai/MainActivity.java"
+          os.makedirs(os.path.dirname(java_path), exist_ok=True)
+          java_code = r"""package com.dongenganimasi.ai;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.DocumentsContract;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.view.View;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import android.widget.Toast;
+
+          import androidx.core.content.FileProvider;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowInsetsCompat;
+
+          import com.getcapacitor.BridgeActivity;
+
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          public class MainActivity extends BridgeActivity {
+              private static final int REQ_PICK_FOLDER = 9101;
+              private static final String PREFS_NAME = "dongeng_ai_prefs";
+              private static final String KEY_TREE_URI = "tree_uri";
+              private static final String KEY_TREE_LABEL = "tree_label";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  // Ensure app content NEVER overlaps Android status bar, camera cutout, or 3-button nav bar
+                  View content = findViewById(android.R.id.content);
+                  if (content != null) {
+                      content.setBackgroundColor(0xFFFFF8EC);
+                      ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+                          Insets bars = insets.getInsets(
+                              WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                          );
+                          v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                          return insets;
+                      });
+                  }
+
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      WebView webView = this.bridge.getWebView();
+                      webView.addJavascriptInterface(new DongengNativeBridge(this), "DongengNative");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_PICK_FOLDER && resultCode == Activity.RESULT_OK && data != null) {
+                      Uri treeUri = data.getData();
+                      if (treeUri != null) {
+                          final int takeFlags = data.getFlags()
+                              & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                          try {
+                              getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
+                          } catch (Exception ignored) {}
+
+                          String docId = "";
+                          try {
+                              docId = DocumentsContract.getTreeDocumentId(treeUri);
+                          } catch (Exception ignored) {}
+                          String label = docId.isEmpty() ? treeUri.getLastPathSegment() : docId.replace("primary:", "");
+                          if (label == null || label.isEmpty()) label = "Folder Pilihan";
+
+                          SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                          prefs.edit()
+                              .putString(KEY_TREE_URI, treeUri.toString())
+                              .putString(KEY_TREE_LABEL, label)
+                              .apply();
+
+                          final String safeLabel = JSONObject.quote(label);
+                          final String safeUri = JSONObject.quote(treeUri.toString());
+                          runOnUiThread(() -> {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  bridge.getWebView().evaluateJavascript(
+                                      "window.__onDongengFolderPicked && window.__onDongengFolderPicked(" + safeLabel + "," + safeUri + ");",
+                                      null
+                                  );
+                              }
+                          });
+                      }
+                  }
+              }
+
+              private boolean isPackageInstalled(String pkg) {
+                  try {
+                      getPackageManager().getPackageInfo(pkg, 0);
+                      return true;
+                  } catch (PackageManager.NameNotFoundException e) {
+                      return false;
+                  }
+              }
+
+              public class DongengNativeBridge {
+                  private final Context ctx;
+                  DongengNativeBridge(Context ctx) { this.ctx = ctx; }
+
+                  @JavascriptInterface
+                  public boolean isNativeApp() { return true; }
+
+                  @JavascriptInterface
+                  public void showToast(String message) {
+                      runOnUiThread(() -> Toast.makeText(ctx, message, Toast.LENGTH_LONG).show());
+                  }
+
+                  @JavascriptInterface
+                  public String getActiveFolder() {
+                      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                      return prefs.getString(KEY_TREE_LABEL, "Movies/DongengAnimasiAI & Pictures/DongengAnimasiAI");
+                  }
+
+                  @JavascriptInterface
+                  public void pickFolder() {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                              intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                  | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                  | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                  | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                              startActivityForResult(intent, REQ_PICK_FOLDER);
+                          } catch (Exception e) {
+                              Toast.makeText(ctx, "Tidak dapat membuka pemilih folder di HP ini.", Toast.LENGTH_LONG).show();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openFolder(String folderName) {
+                      runOnUiThread(() -> {
+                          try {
+                              SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                              String savedUri = prefs.getString(KEY_TREE_URI, "");
+                              Intent intent;
+                              if (!savedUri.isEmpty()) {
+                                  Uri uri = Uri.parse(savedUri);
+                                  intent = new Intent(Intent.ACTION_VIEW);
+                                  intent.setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR);
+                                  intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  startActivity(intent);
+                                  return;
+                              }
+                          } catch (Exception ignored) {}
+
+                          try {
+                              Intent dm = new Intent(Intent.ACTION_VIEW);
+                              Uri uri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMovies%2FDongengAnimasiAI");
+                              dm.setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR);
+                              dm.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              startActivity(dm);
+                          } catch (Exception e) {
+                              try {
+                                  Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                                  startActivity(fallback);
+                              } catch (Exception ex) {
+                                  Toast.makeText(ctx, "File tersimpan di folder Movies/DongengAnimasiAI & Documents/DongengAnimasiAI", Toast.LENGTH_LONG).show();
+                              }
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public boolean saveFileToFolder(String folderName, String fileName, String base64Data, String mimeType) {
+                      try {
+                          byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                          String safeFolder = (folderName == null || folderName.isEmpty()) ? "Dongeng" : folderName.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+
+                          // 1. Save into SAF user-selected folder if available
+                          SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                          String savedTree = prefs.getString(KEY_TREE_URI, "");
+                          if (!savedTree.isEmpty()) {
+                              try {
+                                  Uri treeUri = Uri.parse(savedTree);
+                                  String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                                  Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
+                                  Uri docUri = DocumentsContract.createDocument(getContentResolver(), parentUri, mimeType, safeFolder + "_" + fileName);
+                                  if (docUri != null) {
+                                      try (OutputStream os = getContentResolver().openOutputStream(docUri)) {
+                                          if (os != null) { os.write(bytes); os.flush(); return true; }
+                                      }
+                                  }
+                              } catch (Exception ignored) {}
+                          }
+
+                          // 2. Fallback automatic MediaStore (Android 10+)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ContentResolver resolver = getContentResolver();
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                              values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+
+                              Uri collection;
+                              String relPath;
+                              if (mimeType.startsWith("video/")) {
+                                  collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                                  relPath = Environment.DIRECTORY_MOVIES + "/DongengAnimasiAI/" + safeFolder;
+                              } else if (mimeType.startsWith("image/")) {
+                                  collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                                  relPath = Environment.DIRECTORY_PICTURES + "/DongengAnimasiAI/" + safeFolder;
+                              } else {
+                                  collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                                  relPath = Environment.DIRECTORY_DOWNLOADS + "/DongengAnimasiAI/" + safeFolder;
+                              }
+                              values.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
+                              Uri itemUri = resolver.insert(collection, values);
+                              if (itemUri != null) {
+                                  try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                                      if (os != null) { os.write(bytes); os.flush(); return true; }
+                                  }
+                              }
+                          } else {
+                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DongengAnimasiAI/" + safeFolder);
+                              if (!dir.exists()) dir.mkdirs();
+                              File out = new File(dir, fileName);
+                              try (FileOutputStream fos = new FileOutputStream(out)) {
+                                  fos.write(bytes);
+                                  fos.flush();
+                                  return true;
+                              }
+                          }
+                      } catch (Exception e) {
+                          showToast("Gagal menyimpan " + fileName);
+                      }
+                      return false;
+                  }
+
+                  @JavascriptInterface
+                  public void shareContent(String targetPackage, String platformLabel, String title, String text, String base64Data, String fileName, String mimeType) {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_SEND);
+                              if (base64Data != null && !base64Data.isEmpty() && fileName != null && !fileName.isEmpty()) {
+                                  byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                                  File sharedDir = new File(getCacheDir(), "shared");
+                                  if (!sharedDir.exists()) sharedDir.mkdirs();
+                                  File outFile = new File(sharedDir, fileName);
+                                  try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                      fos.write(bytes);
+                                      fos.flush();
+                                  }
+                                  Uri fileUri = FileProvider.getUriForFile(ctx, getPackageName() + ".fileprovider", outFile);
+                                  intent.setType((mimeType == null || mimeType.isEmpty()) ? "*/*" : mimeType);
+                                  intent.putExtra(Intent.EXTRA_STREAM, fileUri);
+                                  intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              } else {
+                                  intent.setType("text/plain");
+                              }
+
+                              intent.putExtra(Intent.EXTRA_SUBJECT, title == null ? "" : title);
+                              intent.putExtra(Intent.EXTRA_TEXT, text == null ? "" : text);
+
+                              String pkgToUse = targetPackage == null ? "" : targetPackage;
+                              if (pkgToUse.equals("com.whatsapp") && !isPackageInstalled(pkgToUse) && isPackageInstalled("com.whatsapp.w4b")) {
+                                  pkgToUse = "com.whatsapp.w4b";
+                              }
+
+                              if (!pkgToUse.isEmpty() && isPackageInstalled(pkgToUse)) {
+                                  intent.setPackage(pkgToUse);
+                                  try {
+                                      startActivity(intent);
+                                      return;
+                                  } catch (ActivityNotFoundException ignored) {
+                                      intent.setPackage(null);
+                                  }
+                              } else if (!pkgToUse.isEmpty()) {
+                                  Toast.makeText(ctx, platformLabel + " belum terpasang. Membuka menu berbagi umum...", Toast.LENGTH_SHORT).show();
+                              }
+
+                              Intent chooser = Intent.createChooser(intent, "Bagikan Dongeng Animasi AI");
+                              startActivity(chooser);
+                          } catch (Exception e) {
+                              Toast.makeText(ctx, "Gagal membuka menu berbagi: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                          }
+                      });
+                  }
+              }
+          }
+          """
+          with open(java_path, "w", encoding="utf-8") as f:
+              f.write(java_code)
+          print("Native Android patch applied successfully.")
+          PYEOF
+
       - name: Pasang ikon aplikasi Dongeng Animasi AI
         run: |
           if ! command -v convert >/dev/null 2>&1; then

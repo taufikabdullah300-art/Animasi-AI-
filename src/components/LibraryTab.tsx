@@ -13,6 +13,12 @@ import { FolderSettings, StoryItem } from "../types";
 import { APP_ICON_URL, formatDurationLabel } from "../lib/constants";
 import { exportStoryFolderZip } from "../lib/exporter";
 import { saveDirectoryHandle, saveFolderSettings } from "../lib/storage";
+import {
+  isNativeAndroid,
+  nativeGetActiveFolder,
+  nativeOpenFolder,
+  nativePickFolder,
+} from "../lib/nativeBridge";
 
 interface LibraryTabProps {
   stories: StoryItem[];
@@ -56,6 +62,21 @@ export function LibraryTab({
 
   const handlePickFolder = async () => {
     setFolderMsg("");
+
+    if (isNativeAndroid()) {
+      const ok = nativePickFolder((folderName) => {
+        const display = folderName || nativeGetActiveFolder() || "Folder Pilihan";
+        const next: FolderSettings = {
+          mode: "custom",
+          activeFolderPath: display,
+        };
+        saveFolderSettings(next);
+        onFolderSettingsChange(next);
+        setFolderMsg(`Folder penyimpanan aktif diganti ke "${display}".`);
+      });
+      if (ok) return;
+    }
+
     const picker = (window as unknown as {
       showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
     }).showDirectoryPicker;
@@ -79,7 +100,7 @@ export function LibraryTab({
     }
 
     setFolderMsg(
-      "Peramban ini otomatis menyimpan unduhan folder ZIP ke folder Download perangkat Anda."
+      "File otomatis disimpan ke folder Download / Documents/DongengAnimasiAI di HP Anda."
     );
   };
 
@@ -91,8 +112,11 @@ export function LibraryTab({
         onProgress: (lbl) => setFolderMsg(lbl),
       });
       setFolderMsg(msg);
+      if (isNativeAndroid()) {
+        nativeOpenFolder(story.folderName);
+      }
     } catch {
-      setFolderMsg("Tidak dapat membuka atau mengunduh folder cerita.");
+      setFolderMsg("Tidak dapat membuka atau menyimpan folder cerita.");
     }
   };
 

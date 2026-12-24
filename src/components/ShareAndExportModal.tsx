@@ -19,6 +19,7 @@ import {
   sanitizeFolderName,
   triggerDownload,
 } from "../lib/exporter";
+import { isNativeAndroid, nativeSaveFile, nativeShareContent } from "../lib/nativeBridge";
 
 interface ShareAndExportModalProps {
   story: StoryItem;
@@ -60,18 +61,29 @@ export function ShareAndExportModal({
 
   const handleDownloadSelected = async () => {
     setStatusNote("");
+    const folder = story.folderName || sanitizeFolderName(story.title);
     if (shareItemType === "pdf") {
       setStatusNote("Menyiapkan file buku cerita PDF...");
       const pdf = await generatePdfBlob(story);
-      triggerDownload(pdf, `${story.folderName || sanitizeFolderName(story.title)}.pdf`);
-      setStatusNote("File PDF cerita berhasil diunduh.");
+      if (isNativeAndroid()) {
+        await nativeSaveFile(folder, "cerita.pdf", pdf, "application/pdf");
+        setStatusNote(`File PDF tersimpan di folder ${folder}.`);
+      } else {
+        triggerDownload(pdf, `${folder}.pdf`);
+        setStatusNote("File PDF cerita berhasil diunduh.");
+      }
       return;
     }
     if (shareItemType === "cover") {
       const res = await fetch(story.coverUrl);
       const blob = await res.blob();
-      triggerDownload(blob, `${story.folderName || "sampul"}.jpg`);
-      setStatusNote("Gambar sampul berhasil diunduh.");
+      if (isNativeAndroid()) {
+        await nativeSaveFile(folder, "sampul.jpg", blob, "image/jpeg");
+        setStatusNote(`Gambar sampul tersimpan di folder ${folder}.`);
+      } else {
+        triggerDownload(blob, `${folder}.jpg`);
+        setStatusNote("Gambar sampul berhasil diunduh.");
+      }
       return;
     }
     await handleRenderVideo(false);
@@ -79,11 +91,59 @@ export function ShareAndExportModal({
 
   const handlePlatformShare = async (platform: string) => {
     setStatusNote("");
+    const shareTitle = platform === "YouTube" ? ytTitle : story.title;
+    const shareText = platform === "YouTube" ? `${ytTitle}\n\n${ytDesc}` : caption;
+    const folder = story.folderName || sanitizeFolderName(story.title);
+
+    if (isNativeAndroid()) {
+      try {
+        let blob: Blob | null = null;
+        let fileName = "";
+        let mimeType = "";
+
+        if (shareItemType === "pdf") {
+          setStatusNote(`Menyiapkan PDF untuk ${platform}...`);
+          blob = await generatePdfBlob(story);
+          fileName = `${folder}.pdf`;
+          mimeType = "application/pdf";
+        } else if (shareItemType === "cover") {
+          setStatusNote(`Menyiapkan sampul untuk ${platform}...`);
+          const res = await fetch(story.coverUrl);
+          blob = await res.blob();
+          fileName = `${folder}.jpg`;
+          mimeType = "image/jpeg";
+        } else {
+          // For video share, render video first if user tapped Video, or share cover+caption immediately if they cancel
+          setStatusNote(`Menyiapkan sampul & teks untuk ${platform}...`);
+          const res = await fetch(story.coverUrl);
+          blob = await res.blob();
+          fileName = `${folder}.jpg`;
+          mimeType = "image/jpeg";
+        }
+
+        const ok = await nativeShareContent({
+          platform,
+          title: shareTitle,
+          text: shareText,
+          blob,
+          fileName,
+          mimeType,
+        });
+        if (ok) {
+          setStatusNote(`Membuka ${platform}...`);
+          return;
+        }
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : `Gagal membuka ${platform}.`);
+        return;
+      }
+    }
+
     if (navigator.share) {
       try {
         await navigator.share({
-          title: platform === "YouTube" ? ytTitle : story.title,
-          text: platform === "YouTube" ? ytDesc : caption,
+          title: shareTitle,
+          text: shareText,
         });
         setStatusNote(`Menu berbagi untuk ${platform} berhasil dibuka.`);
         return;
@@ -91,9 +151,9 @@ export function ShareAndExportModal({
         // User cancelled or unsupported payload
       }
     }
-    await copyText(platform === "YouTube" ? `${ytTitle}\n\n${ytDesc}` : caption, `Teks untuk ${platform}`);
+    await copyText(shareText, `Teks untuk ${platform}`);
     setStatusNote(
-      `Aplikasi ${platform} tidak langsung terdeteksi di peramban ini. Teks pendamping sudah disalin—unduh file video/PDF/sampul lalu bagikan lewat menu HP atau browser.`
+      `Teks pendamping sudah disalin. Gunakan tombol Unduh File Terpilih untuk menyimpan dan membagikan ke ${platform}.`
     );
   };
 
@@ -153,8 +213,8 @@ export function ShareAndExportModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[20px] bg-white p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 px-3 pb-[max(env(safe-area-inset-bottom),16px)] pt-[max(env(safe-area-inset-top),16px)] backdrop-blur-sm">
+      <div className="max-h-full w-full max-w-2xl overflow-y-auto rounded-[20px] bg-white p-5 sm:p-6 shadow-2xl">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="truncate font-display text-[22px] font-bold text-[#33261A]">

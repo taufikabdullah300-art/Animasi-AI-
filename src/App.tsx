@@ -115,33 +115,33 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FFF8EC] text-[#33261A] flex flex-col">
       {/* Compact Sticky Top App Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#33261A]/10 bg-[#FFF8EC]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-[60px] max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-[#33261A]/10 bg-[#FFF8EC]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+        <div className="mx-auto flex h-[58px] max-w-6xl items-center justify-between gap-2 px-3 sm:px-6">
           <button
             type="button"
             onClick={() => setActiveTab("beranda")}
-            className="flex items-center gap-2.5 whitespace-nowrap shrink-0"
+            className="flex min-w-0 items-center gap-2"
           >
             <img
               src={APP_ICON_URL}
               alt="Logo Dongeng Animasi AI"
-              className="h-9 w-9 rounded-[10px] object-cover shadow-xs"
+              className="h-9 w-9 shrink-0 rounded-[10px] object-cover shadow-xs"
               referrerPolicy="no-referrer"
             />
-            <span className="font-display text-[19px] font-bold tracking-tight text-[#33261A]">
+            <span className="truncate font-display text-[17px] sm:text-[19px] font-bold tracking-tight text-[#33261A]">
               Dongeng Animasi AI
             </span>
           </button>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <PWAInstallButton />
             <button
               type="button"
               onClick={() => setShowProfile(true)}
-              className="flex min-h-[44px] items-center gap-2 rounded-full border border-[#33261A]/15 bg-white px-3.5 text-[14px] font-bold text-[#33261A] hover:bg-[#FFF1B8]/50 whitespace-nowrap shrink-0"
+              className="flex min-h-[42px] items-center gap-1.5 rounded-full border border-[#33261A]/15 bg-white px-2.5 sm:px-3.5 text-[13px] font-bold text-[#33261A] hover:bg-[#FFF1B8]/50 whitespace-nowrap shrink-0"
             >
-              <UserCircle2 className="h-5 w-5 text-[#6C4CF1]" />
-              <span className="max-w-[120px] truncate">{firstName}</span>
+              <UserCircle2 className="h-5 w-5 shrink-0 text-[#6C4CF1]" />
+              <span className="max-w-[74px] sm:max-w-[120px] truncate">{firstName}</span>
             </button>
           </div>
         </div>
@@ -336,9 +336,9 @@ export default function App() {
       {/* Always-visible 5-Tab Bottom Navigation Bar */}
       <nav
         aria-label="Menu Utama"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-[#33261A]/10 bg-white/95 backdrop-blur-md pb-safe"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-[#33261A]/10 bg-white/95 backdrop-blur-md pb-[max(env(safe-area-inset-bottom),6px)]"
       >
-        <div className="mx-auto grid max-w-4xl grid-cols-5 items-center px-1 py-1.5">
+        <div className="mx-auto grid w-full max-w-4xl grid-cols-5 items-center px-1 pt-1.5">
           {NAV_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -347,17 +347,17 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className="flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-[14px] px-1 text-center transition"
+                className="flex min-w-0 min-h-[54px] flex-col items-center justify-center gap-1 rounded-[12px] px-0.5 text-center transition"
               >
                 <span
-                  className={`flex h-8 w-14 items-center justify-center rounded-full transition ${
+                  className={`flex h-7 w-11 sm:h-8 sm:w-14 items-center justify-center rounded-full transition ${
                     active ? "bg-[#FFF1B8] text-[#6C4CF1]" : "text-[#6E5D4E]"
                   }`}
                 >
                   <Icon className="h-5 w-5" />
                 </span>
                 <span
-                  className={`truncate text-[11px] sm:text-[12px] leading-none ${
+                  className={`w-full truncate text-[10px] sm:text-[12px] leading-tight ${
                     active ? "font-extrabold text-[#6C4CF1]" : "font-bold text-[#6E5D4E]"
                   }`}
                 >

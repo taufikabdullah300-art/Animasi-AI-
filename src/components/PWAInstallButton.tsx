@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Check, Copy, Download, ExternalLink, Smartphone, WifiOff, X } from "lucide-react";
+import { isNativeAndroid } from "../lib/nativeBridge";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -75,7 +76,7 @@ export function PWAInstallButton() {
     }
   };
 
-  if (isInstalled) return null;
+  if (isInstalled || isNativeAndroid()) return null;
 
   return (
     <>

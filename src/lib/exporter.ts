@@ -2,6 +2,7 @@ import JSZip from "jszip";
 import { jsPDF } from "jspdf";
 import { ExportAspect, ExportQuality, SceneItem, StoryItem } from "../types";
 import { getDirectoryHandle } from "./storage";
+import { isNativeAndroid, nativeSaveFile } from "./nativeBridge";
 
 export function sanitizeFolderName(title: string, isoDate?: string): string {
   const cleanTitle = title
@@ -541,6 +542,52 @@ export async function exportStoryFolderZip(options: {
 
   if (videoBlob) {
     root.file(`video_dongeng.${videoExt}`, videoBlob);
+  }
+
+  if (isNativeAndroid()) {
+    onProgress?.("Menyimpan seluruh file cerita ke penyimpanan HP...");
+    const saved = await Promise.all([
+      nativeSaveFile(folder, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }), "text/plain"),
+      nativeSaveFile(folder, "subtitle.srt", new Blob([generateSrtContent(story)], { type: "text/plain" }), "application/x-subrip"),
+      nativeSaveFile(folder, "cerita.pdf", pdfBlob, "application/pdf"),
+    ]);
+
+    if (coverData) {
+      await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg");
+    }
+
+    for (const sc of story.scenes) {
+      const imgData = await fetchImageAsDataUrl(sc.imageUrl);
+      if (imgData) {
+        await nativeSaveFile(
+          folder,
+          `adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
+          await dataUrlToJpegBlob(imgData),
+          "image/jpeg"
+        );
+      }
+      if (sc.audioUrl?.startsWith("data:audio/")) {
+        const b64 = sc.audioUrl.split(",")[1];
+        if (b64) {
+          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          await nativeSaveFile(
+            folder,
+            `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
+            new Blob([bytes], { type: "audio/wav" }),
+            "audio/wav"
+          );
+        }
+      }
+    }
+
+    if (videoBlob) {
+      const vMime = videoExt === "mp4" ? "video/mp4" : "video/webm";
+      await nativeSaveFile(folder, `video_dongeng.${videoExt}`, videoBlob, vMime);
+    }
+
+    if (saved.some(Boolean)) {
+      return `Semua file tersimpan di folder DongengAnimasiAI/${folder}`;
+    }
   }
 
   // Try writing directly to user-selected real folder (File System Access API) if granted
