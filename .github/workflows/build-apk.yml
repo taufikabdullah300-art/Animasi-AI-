@@ -23,23 +23,20 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Siapkan Java 17
+      - name: Siapkan Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Siapkan Android SDK
-        uses: android-actions/setup-android@v3
+          java-version: "21"
 
       - name: Pasang dependensi web dan build
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Pasang Capacitor Android
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps --no-save @capacitor/core @capacitor/cli @capacitor/android
           node -e '
             const fs = require("fs");
             const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
@@ -57,7 +54,9 @@ jobs:
 
       - name: Pasang ikon aplikasi Dongeng Animasi AI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          fi
           for spec in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
             dir="android/app/src/main/res/mipmap-${spec%%:*}"
             sz="${spec##*:}"
@@ -67,11 +66,18 @@ jobs:
             convert public/pwa-maskable-512x512.png -resize "${sz}x${sz}!" "$dir/ic_launcher_foreground.png"
           done
 
-      - name: Kompilasi file APK
+      - name: Siapkan Android SDK dan kompilasi file APK
         working-directory: android
         run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "sdk.dir=$SDK_DIR" > local.properties
+          export ANDROID_HOME="$SDK_DIR"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Simpan file APK untuk diunduh
         uses: actions/upload-artifact@v4
