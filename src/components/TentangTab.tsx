@@ -173,8 +173,9 @@ export function TentangTab({ onTryExample, onPlaySample }: TentangTabProps) {
       </section>
 
       {/* Versi & Keterangan */}
-      <footer className="rounded-[20px] bg-white p-5 text-center text-[13px] text-[#6E5D4E] shadow-sm border border-[#33261A]/10 space-y-1">
+      <footer className="rounded-[20px] bg-white p-5 text-center text-[13px] text-[#6E5D4E] shadow-sm border border-[#33261A]/10 space-y-1.5">
         <p className="font-bold text-[#33261A]">Dongeng Animasi AI · Versi 1.0.0</p>
+        <p className="text-[14px] font-bold text-[#6C4CF1]">Dibuat oleh Taufik Abdullah, 2026</p>
         <p>Dibuat untuk orang tua, guru, dan kreator cerita anak Indonesia.</p>
         <p>Semua hasil cerita, gambar, dan video disimpan lokal di folder pilihan pengguna.</p>
       </footer>

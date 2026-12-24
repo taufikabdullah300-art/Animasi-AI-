@@ -590,7 +590,8 @@ async function decodeSceneAudioBuffers(
 async function renderLullabyAudioBuffer(
   decodedScenes: Array<AudioBuffer | null>,
   sceneDurs: number[],
-  sampleRate = 48000
+  sampleRate = 48000,
+  numChannels = 2
 ): Promise<AudioBuffer | null> {
   try {
     const OfflineCtx =
@@ -598,11 +599,12 @@ async function renderLullabyAudioBuffer(
       (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
     if (!OfflineCtx) return null;
     const totalSec = Math.max(2, sceneDurs.reduce((a, b) => a + b, 0));
-    const offline = new OfflineCtx(1, Math.ceil(totalSec * sampleRate), sampleRate);
+    const offline = new OfflineCtx(numChannels, Math.ceil(totalSec * sampleRate), sampleRate);
+    const hasNarration = decodedScenes.some((b) => Boolean(b));
 
-    // Gentle background lullaby melody
+    // Gentle background lullaby melody (louder when no narration track is present)
     const masterGain = offline.createGain();
-    masterGain.gain.value = 0.065;
+    masterGain.gain.value = hasNarration ? 0.065 : 0.18;
     masterGain.connect(offline.destination);
     const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
     let t = 0;
@@ -613,7 +615,7 @@ async function renderLullabyAudioBuffer(
       osc.type = "triangle";
       osc.frequency.value = notes[ni % notes.length];
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.45, t + 0.12);
+      g.gain.linearRampToValueAtTime(0.55, t + 0.1);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
       osc.connect(g);
       g.connect(masterGain);
@@ -638,7 +640,7 @@ async function renderLullabyAudioBuffer(
             src.playbackRate.value = Math.min(1.3, neededRate);
           }
           const ng = offline.createGain();
-          ng.gain.value = 0.95;
+          ng.gain.value = 1.0;
           src.connect(ng);
           ng.connect(offline.destination);
           src.start(cursor);
@@ -720,26 +722,58 @@ async function renderStoryVideoMp4WebCodecs(options: {
     return null;
   }
 
-  // Check optional AAC audio encoding support
-  const sampleRate = 48000;
+  // Negotiate AAC audio encoding config (stereo 48kHz/44.1kHz works most reliably on Android WebView)
+  const audioCandidates: Array<{ sampleRate: number; numberOfChannels: number; bitrate: number }> = [
+    { sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 },
+    { sampleRate: 44100, numberOfChannels: 2, bitrate: 128_000 },
+    { sampleRate: 48000, numberOfChannels: 1, bitrate: 96_000 },
+    { sampleRate: 44100, numberOfChannels: 1, bitrate: 96_000 },
+  ];
+  let chosenAudioCfg: { sampleRate: number; numberOfChannels: number; bitrate: number } | null = null;
   let audioBuffer: AudioBuffer | null = null;
   let useAudio = false;
   if (typeof AudioEncoder !== "undefined" && typeof AudioData !== "undefined") {
-    try {
-      const aSupport = await AudioEncoder.isConfigSupported({
-        codec: "mp4a.40.2",
-        numberOfChannels: 1,
-        sampleRate,
-        bitrate: 96_000,
-      });
-      if (aSupport.supported) {
-        onProgress?.(8, "Menyiapkan musik latar & narasi MP4...");
-        audioBuffer = await renderLullabyAudioBuffer(decodedScenes, sceneDurs, sampleRate);
-        useAudio = Boolean(audioBuffer);
+    for (const cand of audioCandidates) {
+      try {
+        const aSupport = await AudioEncoder.isConfigSupported({
+          codec: "mp4a.40.2",
+          numberOfChannels: cand.numberOfChannels,
+          sampleRate: cand.sampleRate,
+          bitrate: cand.bitrate,
+        });
+        if (aSupport.supported) {
+          chosenAudioCfg = cand;
+          break;
+        }
+      } catch {
+        // try next candidate
       }
-    } catch {
-      useAudio = false;
     }
+    if (chosenAudioCfg) {
+      onProgress?.(8, "Menyiapkan musik latar & narasi MP4...");
+      audioBuffer = await renderLullabyAudioBuffer(
+        decodedScenes,
+        sceneDurs,
+        chosenAudioCfg.sampleRate,
+        chosenAudioCfg.numberOfChannels
+      );
+      if (audioBuffer) {
+        // Verify rendered audio buffer is not completely silent zeros
+        const ch0 = audioBuffer.getChannelData(0);
+        let peak = 0;
+        const step = Math.max(1, Math.floor(ch0.length / 2000));
+        for (let i = 0; i < ch0.length; i += step) {
+          const v = Math.abs(ch0[i]);
+          if (v > peak) peak = v;
+        }
+        useAudio = peak > 0.0005;
+      }
+    }
+  }
+
+  // Never ship a silent MP4 via WebCodecs if AudioEncoder isn't available — let MediaRecorder try OS audio
+  if (!useAudio || !chosenAudioCfg || !audioBuffer) {
+    return null;
   }
 
   const target = new ArrayBufferTarget();
@@ -751,19 +785,18 @@ async function renderStoryVideoMp4WebCodecs(options: {
       height,
       frameRate: fps,
     },
-    ...(useAudio
-      ? {
-          audio: {
-            codec: "aac",
-            numberOfChannels: 1,
-            sampleRate,
-          },
-        }
-      : {}),
+    audio: {
+      codec: "aac",
+      numberOfChannels: chosenAudioCfg.numberOfChannels,
+      sampleRate: chosenAudioCfg.sampleRate,
+    },
     fastStart: "in-memory",
   });
 
   let encodeError: Error | null = null;
+  let audioEncodeError: Error | null = null;
+  let audioChunkCount = 0;
+
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
     error: (e) => {
@@ -772,22 +805,21 @@ async function renderStoryVideoMp4WebCodecs(options: {
   });
   videoEncoder.configure(supportedVideoConfig);
 
-  let audioEncoder: AudioEncoder | null = null;
-  if (useAudio && audioBuffer) {
-    audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: (e) => {
-        // Non-fatal: keep going if audio encoder hits a snag
-        console.warn("AudioEncoder error:", e);
-      },
-    });
-    audioEncoder.configure({
-      codec: "mp4a.40.2",
-      numberOfChannels: 1,
-      sampleRate,
-      bitrate: 96_000,
-    });
-  }
+  const audioEncoder = new AudioEncoder({
+    output: (chunk, meta) => {
+      audioChunkCount++;
+      muxer.addAudioChunk(chunk, meta);
+    },
+    error: (e) => {
+      audioEncodeError = e instanceof Error ? e : new Error(String(e));
+    },
+  });
+  audioEncoder.configure({
+    codec: "mp4a.40.2",
+    numberOfChannels: chosenAudioCfg.numberOfChannels,
+    sampleRate: chosenAudioCfg.sampleRate,
+    bitrate: chosenAudioCfg.bitrate,
+  });
 
   const totalFrames = Math.round(sceneDurs.reduce((a, b) => a + b, 0) * fps);
   let frameIndex = 0;
@@ -846,21 +878,28 @@ async function renderStoryVideoMp4WebCodecs(options: {
     onProgress?.(94, "Menyelesaikan trek video & audio MP4...");
     await videoEncoder.flush();
 
-    if (audioEncoder && audioBuffer) {
-      const channelData = audioBuffer.getChannelData(0);
+    if (audioEncoder && audioBuffer && chosenAudioCfg) {
+      const chCount = chosenAudioCfg.numberOfChannels;
+      const sr = chosenAudioCfg.sampleRate;
+      const totalSamples = audioBuffer.length;
       const chunkFrames = 1024;
-      for (let offset = 0; offset < channelData.length; offset += chunkFrames) {
+      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
         if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
-        const len = Math.min(chunkFrames, channelData.length - offset);
-        const slice = new Float32Array(len);
-        slice.set(channelData.subarray(offset, offset + len));
+        if (audioEncodeError) throw audioEncodeError;
+        const len = Math.min(chunkFrames, totalSamples - offset);
+        // f32-planar lays out channels sequentially: [ch0 samples..., ch1 samples...]
+        const planar = new Float32Array(len * chCount);
+        for (let c = 0; c < chCount; c++) {
+          const chData = audioBuffer.getChannelData(Math.min(c, audioBuffer.numberOfChannels - 1));
+          planar.set(chData.subarray(offset, offset + len), c * len);
+        }
         const audioData = new AudioData({
           format: "f32-planar",
-          sampleRate,
+          sampleRate: sr,
           numberOfFrames: len,
-          numberOfChannels: 1,
-          timestamp: Math.round((offset * 1_000_000) / sampleRate),
-          data: slice,
+          numberOfChannels: chCount,
+          timestamp: Math.round((offset * 1_000_000) / sr),
+          data: planar,
         });
         audioEncoder.encode(audioData);
         audioData.close();
@@ -871,12 +910,16 @@ async function renderStoryVideoMp4WebCodecs(options: {
       await audioEncoder.flush();
     }
 
+    if (audioChunkCount === 0 || audioEncodeError) {
+      throw audioEncodeError || new Error("Trek audio MP4 kosong.");
+    }
+
     muxer.finalize();
     const mp4Blob = new Blob([target.buffer], { type: "video/mp4" });
     if (mp4Blob.size < 1024) {
       throw new Error("Hasil MP4 kosong.");
     }
-    onProgress?.(100, "Video MP4 selesai dirender!");
+    onProgress?.(100, "Video MP4 bersuara selesai dirender!");
     return { blob: mp4Blob, ext: "mp4", mimeType: "video/mp4" };
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -909,6 +952,7 @@ export async function renderStoryVideoBlob(options: {
   mimeType: string;
   durationSec: number;
   sceneDurs: number[];
+  narratedCount: number;
 }> {
   const { story, quality, aspect, maxTotalDurationSec, signal, onProgress } = options;
   const { width, height } = getVideoDimensions(quality, aspect);
@@ -924,6 +968,7 @@ export async function renderStoryVideoBlob(options: {
   // Decode recorded narration audio first so slide timings never cut off speech
   onProgress?.(3, "Menyelaraskan durasi slide & narasi...");
   const decodedScenes = await decodeSceneAudioBuffers(story);
+  const narratedCount = decodedScenes.filter((b) => Boolean(b)).length;
   const sceneDurs = computeSynchronizedSceneDurations(
     story,
     decodedScenes.map((b) => (b ? b.duration : null)),
@@ -938,7 +983,7 @@ export async function renderStoryVideoBlob(options: {
     loadedImages.push(img);
   }
 
-  // 1. Prefer real H.264 MP4 via WebCodecs + mp4-muxer (playable on Gallery, WA, IG, FB, YT)
+  // 1. Prefer real H.264 + AAC MP4 via WebCodecs + mp4-muxer (playable on Gallery, WA, IG, FB, YT)
   const mp4Result = await renderStoryVideoMp4WebCodecs({
     story,
     canvas,
@@ -955,7 +1000,7 @@ export async function renderStoryVideoBlob(options: {
     onProgress,
   });
   if (mp4Result) {
-    return { ...mp4Result, durationSec: totalDurationSec, sceneDurs };
+    return { ...mp4Result, durationSec: totalDurationSec, sceneDurs, narratedCount };
   }
 
   if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
@@ -974,7 +1019,7 @@ export async function renderStoryVideoBlob(options: {
       }
       const dest = audioCtx.createMediaStreamDestination();
       const masterGain = audioCtx.createGain();
-      masterGain.gain.value = 0.065;
+      masterGain.gain.value = narratedCount > 0 ? 0.065 : 0.18;
       masterGain.connect(dest);
 
       const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
@@ -1114,6 +1159,7 @@ export async function renderStoryVideoBlob(options: {
       mimeType: chosen.mime,
       durationSec: totalDurationSec,
       sceneDurs,
+      narratedCount,
     };
   } catch (err) {
     if (recorder.state !== "inactive") recorder.stop();

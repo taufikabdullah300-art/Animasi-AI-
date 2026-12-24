@@ -1,16 +1,24 @@
 import React, { useMemo, useState } from "react";
 import {
+  Calendar,
+  Download,
   Folder,
   FolderOpen,
   Heart,
+  History,
   Play,
   Search,
   Share2,
-  SlidersHorizontal,
   Trash2,
+  Volume2,
+  X,
 } from "lucide-react";
 import { FolderSettings, StoryItem } from "../types";
-import { APP_ICON_URL, formatDurationLabel } from "../lib/constants";
+import {
+  APP_ICON_URL,
+  formatDurationLabel,
+  getPlatformPreset,
+} from "../lib/constants";
 import { exportStoryFolderZip } from "../lib/exporter";
 import { saveDirectoryHandle, saveFolderSettings } from "../lib/storage";
 import {
@@ -32,6 +40,40 @@ interface LibraryTabProps {
   onCreateNew: () => void;
 }
 
+function getLocalDateKey(isoDate: string): string {
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return "unknown";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function formatDateHeading(dateKey: string): string {
+  if (dateKey === "unknown") return "Tanggal Tidak Diketahui";
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  const todayKey = getLocalDateKey(new Date().toISOString());
+  const yest = new Date();
+  yest.setDate(yest.getDate() - 1);
+  const yestKey = getLocalDateKey(yest.toISOString());
+  const formatted = dt.toLocaleDateString("id-ID", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+  if (dateKey === todayKey) return `Hari ini · ${formatted}`;
+  if (dateKey === yestKey) return `Kemarin · ${formatted}`;
+  return formatted;
+}
+
+function formatTimeLabel(isoDate: string): string {
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
+}
+
 export function LibraryTab({
   stories,
   folderSettings,
@@ -44,21 +86,45 @@ export function LibraryTab({
   onCreateNew,
 }: LibraryTabProps) {
   const [query, setQuery] = useState("");
+  const [dateFilter, setDateFilter] = useState("");
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<StoryItem | null>(null);
   const [folderMsg, setFolderMsg] = useState("");
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return stories.filter((s) => {
-      if (onlyFavorites && !s.isFavorite) return false;
-      if (!q) return true;
-      return (
-        s.title.toLowerCase().includes(q) ||
-        s.mainCharacter.toLowerCase().includes(q)
-      );
-    });
-  }, [stories, query, onlyFavorites]);
+    return [...stories]
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      )
+      .filter((s) => {
+        if (onlyFavorites && !s.isFavorite) return false;
+        if (dateFilter && getLocalDateKey(s.createdAt) !== dateFilter) return false;
+        if (!q) return true;
+        const dateText = formatDateHeading(getLocalDateKey(s.createdAt)).toLowerCase();
+        return (
+          s.title.toLowerCase().includes(q) ||
+          s.mainCharacter.toLowerCase().includes(q) ||
+          dateText.includes(q)
+        );
+      });
+  }, [stories, query, dateFilter, onlyFavorites]);
+
+  const groupedByDate = useMemo(() => {
+    const groups = new Map<string, StoryItem[]>();
+    for (const st of filtered) {
+      const key = getLocalDateKey(st.createdAt);
+      const list = groups.get(key) || [];
+      list.push(st);
+      groups.set(key, list);
+    }
+    return Array.from(groups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [filtered]);
+
+  const totalUniqueDates = useMemo(() => {
+    return new Set(stories.map((s) => getLocalDateKey(s.createdAt))).size;
+  }, [stories]);
 
   const handlePickFolder = async () => {
     setFolderMsg("");
@@ -120,15 +186,27 @@ export function LibraryTab({
     }
   };
 
+  const hasActiveFilter = Boolean(query.trim() || dateFilter || onlyFavorites);
+
   return (
     <div className="mx-auto max-w-6xl space-y-5 pb-10">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-display text-[26px] font-bold text-[#33261A]">Perpustakaan Cerita</h1>
+          <h1 className="font-display text-[26px] font-bold text-[#33261A]">
+            Perpustakaan &amp; Riwayat Animasi
+          </h1>
           <p className="text-[15px] text-[#6E5D4E]">
-            Semua dongeng tersimpan lokal di perangkat dan bisa diputar offline.
+            Riwayat animasi yang sudah dibuat diurutkan berdasarkan tanggal.
           </p>
         </div>
+        {stories.length > 0 && (
+          <div className="flex items-center gap-2 rounded-[14px] bg-white px-3.5 py-2 text-[13px] font-bold text-[#33261A] border border-[#33261A]/10 tabular-nums">
+            <History className="h-4 w-4 text-[#6C4CF1]" />
+            <span>
+              {stories.length} animasi · {totalUniqueDates} tanggal
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Active folder panel */}
@@ -160,18 +238,50 @@ export function LibraryTab({
         </div>
       )}
 
-      {/* Search & favorite filter */}
-      <div className="flex flex-col gap-3 sm:flex-row">
-        <div className="relative flex-1">
+      {/* Search text, Date search & Favorite filter */}
+      <div className="grid gap-3 md:grid-cols-[1fr_auto_auto]">
+        <div className="relative">
           <Search className="absolute left-3.5 top-1/2 h-5 w-5 -translate-y-1/2 text-[#6E5D4E]" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Cari judul cerita atau nama karakter..."
-            className="h-[54px] w-full rounded-[16px] border border-[#33261A]/15 bg-white pl-11 pr-4 text-[16px] outline-none focus:border-[#6C4CF1]"
+            placeholder="Cari judul animasi, karakter, atau tanggal..."
+            className="h-[54px] w-full rounded-[16px] border border-[#33261A]/15 bg-white pl-11 pr-10 text-[15px] outline-none focus:border-[#6C4CF1]"
           />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              aria-label="Hapus pencarian"
+              className="absolute right-2.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[#6E5D4E] hover:bg-[#33261A]/5"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
+
+        <div className="relative flex items-center">
+          <Calendar className="pointer-events-none absolute left-3.5 h-5 w-5 text-[#6C4CF1]" />
+          <input
+            type="date"
+            value={dateFilter}
+            onChange={(e) => setDateFilter(e.target.value)}
+            aria-label="Cari berdasarkan tanggal"
+            className="h-[54px] w-full rounded-[16px] border border-[#33261A]/15 bg-white pl-11 pr-10 text-[15px] font-semibold text-[#33261A] outline-none focus:border-[#6C4CF1] md:w-[215px]"
+          />
+          {dateFilter && (
+            <button
+              type="button"
+              onClick={() => setDateFilter("")}
+              aria-label="Hapus filter tanggal"
+              className="absolute right-2 flex h-8 w-8 items-center justify-center rounded-full text-[#6E5D4E] hover:bg-[#33261A]/5"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={() => setOnlyFavorites((v) => !v)}
@@ -186,7 +296,27 @@ export function LibraryTab({
         </button>
       </div>
 
-      {filtered.length === 0 ? (
+      {hasActiveFilter && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-[#6E5D4E]">
+          <span>
+            Menampilkan <strong className="text-[#33261A]">{filtered.length}</strong> animasi
+            {dateFilter ? ` pada tanggal ${formatDateHeading(dateFilter)}` : ""}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setDateFilter("");
+              setOnlyFavorites(false);
+            }}
+            className="font-bold text-[#6C4CF1] underline underline-offset-2"
+          >
+            Tampilkan Semua
+          </button>
+        </div>
+      )}
+
+      {groupedByDate.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-[20px] bg-white px-6 py-12 text-center shadow-sm border border-[#33261A]/10">
           <img
             src={APP_ICON_URL}
@@ -196,13 +326,13 @@ export function LibraryTab({
           />
           <p className="font-display text-[20px] font-bold text-[#33261A]">
             {stories.length === 0
-              ? "Belum ada cerita. Yuk buat cerita pertamamu"
-              : "Cerita yang dicari belum ditemukan"}
+              ? "Belum ada animasi. Yuk buat animasi pertamamu"
+              : "Animasi yang dicari belum ditemukan"}
           </p>
           <p className="mt-1 text-[14px] text-[#6E5D4E]">
             {stories.length === 0
-              ? "Tekan tombol di bawah untuk mulai membuat dongeng anak pertamamu."
-              : "Coba ubah kata kunci pencarian atau matikan filter favorit."}
+              ? "Tekan tombol di bawah untuk mulai membuat dongeng animasi pertamamu."
+              : "Coba ubah kata kunci pencarian, tanggal, atau matikan filter favorit."}
           </p>
           {stories.length === 0 && (
             <button
@@ -215,92 +345,141 @@ export function LibraryTab({
           )}
         </div>
       ) : (
-        <div className="grid gap-5 md:grid-cols-2">
-          {filtered.map((story) => (
-            <article
-              key={story.id}
-              className="flex flex-col overflow-hidden rounded-[20px] bg-white shadow-sm border border-[#33261A]/10"
-            >
-              <div className="relative aspect-video w-full overflow-hidden bg-[#1E1638]">
-                <img
-                  src={story.coverUrl}
-                  alt={story.title}
-                  className="h-full w-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-                <button
-                  type="button"
-                  onClick={() => onToggleFavorite(story)}
-                  className="absolute right-3 top-3 flex h-11 w-11 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-xs hover:bg-black/70"
-                  aria-label="Favoritkan cerita"
-                >
-                  <Heart
-                    className={`h-5 w-5 ${story.isFavorite ? "fill-[#FFC93D] text-[#FFC93D]" : ""}`}
-                  />
-                </button>
-              </div>
-
-              <div className="flex flex-1 flex-col p-5">
-                <h2 className="font-display text-[20px] font-bold leading-snug text-[#33261A]">
-                  {story.title}
-                </h2>
-                <p className="mt-1.5 text-[14px] text-[#6E5D4E]">
-                  {story.mainCharacter}
-                </p>
-                <p className="mt-2 text-[13px] text-[#6E5D4E] tabular-nums">
-                  {formatDurationLabel(story.durationSec)} · {story.scenes.length} adegan ·{" "}
-                  {story.estimatedSizeMb} MB ·{" "}
-                  {new Date(story.createdAt).toLocaleDateString("id-ID")}
-                </p>
-                <p className="mt-1 truncate text-[13px] text-[#6C4CF1]">
-                  Folder: {story.folderLocation}/{story.folderName}
-                </p>
-
-                <div className="mt-4 grid grid-cols-2 gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => onPlay(story)}
-                    className="flex min-h-[50px] items-center justify-center gap-1.5 rounded-[14px] bg-[#6C4CF1] px-3 text-[14px] font-bold text-white hover:bg-[#5436D6]"
-                  >
-                    <Play className="h-4 w-4 fill-current" />
-                    <span>Putar</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onShare(story)}
-                    className="flex min-h-[50px] items-center justify-center gap-1.5 rounded-[14px] bg-[#FF8A3D] px-3 text-[14px] font-bold text-white hover:bg-[#EA7121]"
-                  >
-                    <Share2 className="h-4 w-4" />
-                    <span>Bagikan</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenFolder(story)}
-                    className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#FFF8EC] px-3 text-[13px] font-bold text-[#33261A] hover:bg-[#FFF1B8]"
-                  >
-                    <FolderOpen className="h-4 w-4" />
-                    <span>Buka Folder</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onExport(story)}
-                    className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#FFF8EC] px-3 text-[13px] font-bold text-[#33261A] hover:bg-[#FFF1B8]"
-                  >
-                    <SlidersHorizontal className="h-4 w-4" />
-                    <span>Ekspor Ukuran</span>
-                  </button>
+        <div className="space-y-6">
+          {groupedByDate.map(([dateKey, items]) => (
+            <section key={dateKey} className="space-y-3">
+              {/* Date Group Header */}
+              <div className="flex items-center justify-between gap-3 border-b border-[#33261A]/10 pb-2">
+                <div className="flex items-center gap-2">
+                  <Calendar className="h-4 w-4 text-[#6C4CF1]" />
+                  <h2 className="font-display text-[18px] font-bold text-[#33261A]">
+                    {formatDateHeading(dateKey)}
+                  </h2>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(story)}
-                  className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-[12px] text-[13px] font-bold text-red-700 hover:bg-red-50"
-                >
-                  <Trash2 className="h-4 w-4" />
-                  <span>Hapus Cerita</span>
-                </button>
+                <span className="rounded-lg bg-[#FFF1B8] px-2.5 py-1 text-[12px] font-bold text-[#33261A] tabular-nums">
+                  {items.length} animasi
+                </span>
               </div>
-            </article>
+
+              {/* History List Rows with Save & Preview right beside description */}
+              <div className="space-y-3">
+                {items.map((story) => {
+                  const narratedCount = story.scenes.filter((sc) => Boolean(sc.audioUrl)).length;
+                  const platformLabel = story.targetPlatform
+                    ? getPlatformPreset(story.targetPlatform).shortLabel
+                    : "Video";
+                  const aspectLabel = story.targetAspect || "16:9";
+                  const timeStr = formatTimeLabel(story.createdAt);
+
+                  return (
+                    <article
+                      key={story.id}
+                      className="rounded-[20px] bg-white p-4 shadow-sm border border-[#33261A]/10"
+                    >
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                        {/* Thumbnail */}
+                        <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[14px] bg-[#1E1638] sm:w-44">
+                          <img
+                            src={story.coverUrl}
+                            alt={story.title}
+                            className="h-full w-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onToggleFavorite(story)}
+                            className="absolute right-2 top-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-xs hover:bg-black/70"
+                            aria-label="Favoritkan cerita"
+                          >
+                            <Heart
+                              className={`h-4 w-4 ${
+                                story.isFavorite ? "fill-[#FFC93D] text-[#FFC93D]" : ""
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {/* Video Description / Keterangan */}
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <h3 className="font-display text-[19px] font-bold leading-snug text-[#33261A] line-clamp-2">
+                            {story.title}
+                          </h3>
+                          <p className="text-[14px] font-semibold text-[#5C4B3B]">
+                            Tokoh: {story.mainCharacter}
+                          </p>
+                          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-[#6E5D4E] tabular-nums">
+                            {timeStr && <span>Jam {timeStr}</span>}
+                            <span>· {formatDurationLabel(story.durationSec)}</span>
+                            <span>· {story.scenes.length} adegan</span>
+                            <span>
+                              · {platformLabel} ({aspectLabel})
+                            </span>
+                            <span>· {story.estimatedSizeMb} MB</span>
+                          </p>
+                          <p className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px]">
+                            <span className="inline-flex items-center gap-1 font-bold text-[#6C4CF1] tabular-nums">
+                              <Volume2 className="h-3.5 w-3.5" />
+                              {narratedCount}/{story.scenes.length} suara narator
+                            </span>
+                            <span className="truncate text-[#6E5D4E]">
+                              Folder: {story.folderName}
+                            </span>
+                          </p>
+                        </div>
+
+                        {/* Primary side-by-side Preview & Save buttons */}
+                        <div className="grid shrink-0 grid-cols-2 gap-2 sm:flex sm:flex-col sm:w-[136px]">
+                          <button
+                            type="button"
+                            onClick={() => onPlay(story)}
+                            className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
+                          >
+                            <Play className="h-4 w-4 fill-current" />
+                            <span>Preview</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onExport(story)}
+                            className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#FF8A3D] px-4 text-[14px] font-bold text-white hover:bg-[#EA7121]"
+                          >
+                            <Download className="h-4 w-4" />
+                            <span>Save</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Secondary actions */}
+                      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[#33261A]/8 pt-3">
+                        <button
+                          type="button"
+                          onClick={() => onShare(story)}
+                          className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-[12px] bg-[#FFF8EC] px-3.5 text-[13px] font-bold text-[#33261A] hover:bg-[#FFF1B8]"
+                        >
+                          <Share2 className="h-4 w-4 text-[#6C4CF1]" />
+                          <span>Bagikan</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenFolder(story)}
+                          className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-[12px] bg-[#FFF8EC] px-3.5 text-[13px] font-bold text-[#33261A] hover:bg-[#FFF1B8]"
+                        >
+                          <FolderOpen className="h-4 w-4 text-[#2FA8FF]" />
+                          <span>Buka Folder</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(story)}
+                          className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-[12px] px-3 text-[13px] font-bold text-red-700 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          <span>Hapus</span>
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
           ))}
         </div>
       )}
@@ -309,9 +488,9 @@ export function LibraryTab({
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-[20px] bg-white p-6 shadow-xl text-center">
-            <h3 className="font-display text-[20px] font-bold text-[#33261A]">Hapus cerita ini?</h3>
+            <h3 className="font-display text-[20px] font-bold text-[#33261A]">Hapus animasi ini?</h3>
             <p className="mt-2 text-[14px] text-[#6E5D4E]">
-              &ldquo;{confirmDelete.title}&rdquo; akan dihapus dari perangkat ini.
+              &ldquo;{confirmDelete.title}&rdquo; akan dihapus dari riwayat perangkat ini.
             </p>
             <div className="mt-5 grid grid-cols-2 gap-3">
               <button

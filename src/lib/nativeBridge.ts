@@ -31,6 +31,8 @@ export interface DongengNativeAPI {
   beginSaveFile?: (folderName: string, fileName: string, mimeType: string) => string;
   appendSaveFileChunk?: (sessionId: string, base64Chunk: string) => boolean;
   finishSaveFile?: (sessionId: string) => boolean;
+  speakText?: (text: string) => void;
+  stopSpeaking?: () => void;
   showToast?: (message: string) => void;
 }
 
@@ -194,4 +196,22 @@ export async function nativeSaveFile(
   if (!native.saveFileToFolder) return false;
   const b64 = await blobToBase64Pure(blob);
   return native.saveFileToFolder(folderName, fileName, b64, mimeType);
+}
+
+export function nativeSpeak(text: string): boolean {
+  if (!text?.trim() || !window.DongengNative?.speakText) return false;
+  try {
+    window.DongengNative.speakText(text.trim());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function nativeStopSpeak(): void {
+  try {
+    window.DongengNative?.stopSpeaking?.();
+  } catch {
+    // ignore
+  }
 }

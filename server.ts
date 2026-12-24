@@ -717,10 +717,42 @@ app.post("/api/ai/tts", async (req, res) => {
       throw lastTtsErr || new Error("AI tidak mengembalikan audio narator.");
     }
 
+    let wavBuffer = Buffer.from(audio.data, "base64");
+    const isRiffWav =
+      wavBuffer.length >= 12 &&
+      wavBuffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      wavBuffer.subarray(8, 12).toString("ascii") === "WAVE";
+
+    if (!isRiffWav) {
+      // Defensive fallback: wrap headerless 24kHz mono 16-bit PCM into a valid WAV container
+      const sampleRate = 24000;
+      const numChannels = 1;
+      const bitsPerSample = 16;
+      const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+      const blockAlign = (numChannels * bitsPerSample) / 8;
+      const dataSize = wavBuffer.length;
+      const header = Buffer.alloc(44);
+      header.write("RIFF", 0);
+      header.writeUInt32LE(36 + dataSize, 4);
+      header.write("WAVE", 8);
+      header.write("fmt ", 12);
+      header.writeUInt32LE(16, 16);
+      header.writeUInt16LE(1, 20);
+      header.writeUInt16LE(numChannels, 22);
+      header.writeUInt32LE(sampleRate, 24);
+      header.writeUInt32LE(byteRate, 28);
+      header.writeUInt16LE(blockAlign, 32);
+      header.writeUInt16LE(bitsPerSample, 34);
+      header.write("data", 36);
+      header.writeUInt32LE(dataSize, 40);
+      wavBuffer = Buffer.concat([header, wavBuffer]);
+    }
+
+    const wavBase64 = wavBuffer.toString("base64");
     res.json({
       mimeType: "audio/wav",
-      base64: audio.data,
-      dataUrl: `data:audio/wav;base64,${audio.data}`,
+      base64: wavBase64,
+      dataUrl: `data:audio/wav;base64,${wavBase64}`,
     });
   } catch (err) {
     const mapped = mapGeminiError(err, "suara narator");

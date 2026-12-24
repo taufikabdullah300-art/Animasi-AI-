@@ -109,6 +109,7 @@ jobs:
           import android.os.Environment;
           import android.provider.DocumentsContract;
           import android.provider.MediaStore;
+          import android.speech.tts.TextToSpeech;
           import android.util.Base64;
           import android.view.View;
           import android.webkit.JavascriptInterface;
@@ -130,6 +131,7 @@ jobs:
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.util.HashMap;
+          import java.util.Locale;
           import java.util.Map;
           import java.util.UUID;
 
@@ -138,6 +140,8 @@ jobs:
               private static final String PREFS_NAME = "dongeng_ai_prefs";
               private static final String KEY_TREE_URI = "tree_uri";
               private static final String KEY_TREE_LABEL = "tree_label";
+              private TextToSpeech tts;
+              private volatile boolean ttsReady = false;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -156,10 +160,41 @@ jobs:
                       });
                   }
 
+                  // Initialize native Indonesian TextToSpeech for reliable slide narration in APK
+                  try {
+                      tts = new TextToSpeech(this, status -> {
+                          if (status == TextToSpeech.SUCCESS && tts != null) {
+                              int langRes = tts.setLanguage(new Locale("id", "ID"));
+                              if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                  tts.setLanguage(Locale.getDefault());
+                              }
+                              tts.setSpeechRate(0.90f);
+                              tts.setPitch(1.04f);
+                              ttsReady = true;
+                          }
+                      });
+                  } catch (Exception ignored) {
+                      ttsReady = false;
+                  }
+
                   if (this.bridge != null && this.bridge.getWebView() != null) {
                       WebView webView = this.bridge.getWebView();
+                      webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
                       webView.addJavascriptInterface(new DongengNativeBridge(this), "DongengNative");
                   }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (tts != null) {
+                      try {
+                          tts.stop();
+                          tts.shutdown();
+                      } catch (Exception ignored) {}
+                      tts = null;
+                      ttsReady = false;
+                  }
+                  super.onDestroy();
               }
 
               @Override
@@ -216,6 +251,29 @@ jobs:
 
                   @JavascriptInterface
                   public boolean isNativeApp() { return true; }
+
+                  @JavascriptInterface
+                  public void speakText(String text) {
+                      if (text == null || text.trim().isEmpty()) return;
+                      runOnUiThread(() -> {
+                          try {
+                              if (tts != null && ttsReady) {
+                                  tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, null, "dongeng_" + System.currentTimeMillis());
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void stopSpeaking() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (tts != null) {
+                                  tts.stop();
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
 
                   @JavascriptInterface
                   public void showToast(String message) {

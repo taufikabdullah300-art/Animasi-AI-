@@ -79,6 +79,7 @@ export function ShareAndExportModal({
       mimeType: string;
       durationSec: number;
       sceneDurs: number[];
+      narratedCount: number;
     };
   } | null>(null);
 
@@ -105,6 +106,7 @@ export function ShareAndExportModal({
     mimeType: string;
     durationSec: number;
     sceneDurs: number[];
+    narratedCount: number;
   }> => {
     let workingStory = activeStory;
 
@@ -349,8 +351,12 @@ export function ShareAndExportModal({
           video.mimeType
         );
         if (saved) {
+          const voiceNote =
+            video.narratedCount > 0
+              ? `${video.narratedCount}/${activeStory.scenes.length} suara narator`
+              : "musik latar saja (suara AI sedang penuh/offline)";
           setStatusNote(
-            `Video ${folder}_video_${aspect.replace(":", "x")}_${quality}.${video.ext} (${resLabel}, ${video.durationSec} detik) berhasil disimpan ke folder aktif!`
+            `Video ${folder}_video_${aspect.replace(":", "x")}_${quality}.${video.ext} (${resLabel}, ${video.durationSec} detik, ${voiceNote}) berhasil disimpan ke folder aktif!`
           );
         } else {
           setStatusNote(
@@ -359,8 +365,12 @@ export function ShareAndExportModal({
         }
       } else {
         triggerDownload(video.blob, `${baseName}.${video.ext}`);
+        const voiceNote =
+          video.narratedCount > 0
+            ? `${video.narratedCount}/${activeStory.scenes.length} suara narator`
+            : "musik latar saja (suara AI sedang penuh/offline)";
         setStatusNote(
-          `Video ${baseName}.${video.ext} (${resLabel}, ${video.durationSec} detik) berhasil diunduh!`
+          `Video ${baseName}.${video.ext} (${resLabel}, ${video.durationSec} detik, ${voiceNote}) berhasil diunduh!`
         );
       }
     } catch (err) {

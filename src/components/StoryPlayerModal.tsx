@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { StoryItem } from "../types";
 import { getPlatformPreset } from "../lib/constants";
+import { nativeSpeak, nativeStopSpeak } from "../lib/nativeBridge";
 
 interface StoryPlayerModalProps {
   story: StoryItem;
@@ -53,8 +54,12 @@ export function StoryPlayerModal({
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return;
         const ctx = new AudioCtx();
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => undefined);
+        }
         const gain = ctx.createGain();
-        gain.gain.value = isMuted ? 0 : 0.035; // ducked while narrator talks
+        const hasAudio = Boolean(currentScene?.audioUrl);
+        gain.gain.value = isMuted ? 0 : hasAudio ? 0.055 : 0.11;
         gain.connect(ctx.destination);
         musicCtxRef.current = ctx;
         musicGainRef.current = gain;
@@ -92,16 +97,21 @@ export function StoryPlayerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Duck / mute background music
+  // Duck / mute background music & resume suspended AudioContext on playback
   useEffect(() => {
-    if (musicGainRef.current) {
-      musicGainRef.current.gain.value = isMuted || !isPlaying ? 0 : 0.03;
+    if (isPlaying && !isMuted && musicCtxRef.current?.state === "suspended") {
+      musicCtxRef.current.resume().catch(() => undefined);
     }
-  }, [isMuted, isPlaying]);
+    if (musicGainRef.current) {
+      const hasAudio = Boolean(currentScene?.audioUrl);
+      musicGainRef.current.gain.value = isMuted || !isPlaying ? 0 : hasAudio ? 0.055 : 0.11;
+    }
+  }, [isMuted, isPlaying, currentScene?.audioUrl]);
 
-  // Play narrator audio (recorded Gemini TTS WAV or Indonesian SpeechSynthesis)
+  // Play narrator audio (recorded Gemini TTS WAV, native Android TTS, or web SpeechSynthesis)
   useEffect(() => {
     window.speechSynthesis?.cancel();
+    nativeStopSpeak();
     if (audioElRef.current) {
       audioElRef.current.pause();
       audioElRef.current = null;
@@ -112,8 +122,13 @@ export function StoryPlayerModal({
     let speakTimer: number | null = null;
 
     const speakFallback = (text: string) => {
-      if (cancelled || !("speechSynthesis" in window) || !text) return;
-      // Android WebView/Chrome silently drops speak() called in the same tick as cancel()
+      if (cancelled || !text?.trim()) return;
+      // Prefer real Android TextToSpeech (id-ID) inside Capacitor APK where web SpeechSynthesis is silent
+      if (nativeSpeak(text)) {
+        return;
+      }
+      if (!("speechSynthesis" in window)) return;
+      // Chrome/WebView silently drops speak() called in the same tick as cancel()
       speakTimer = window.setTimeout(() => {
         if (cancelled) return;
         const utter = new SpeechSynthesisUtterance(text);
@@ -157,6 +172,7 @@ export function StoryPlayerModal({
       cancelled = true;
       if (speakTimer !== null) clearTimeout(speakTimer);
       window.speechSynthesis?.cancel();
+      nativeStopSpeak();
       if (audioElRef.current) {
         audioElRef.current.pause();
         audioElRef.current = null;
@@ -242,6 +258,7 @@ export function StoryPlayerModal({
           type="button"
           onClick={() => {
             window.speechSynthesis?.cancel();
+            nativeStopSpeak();
             onClose();
           }}
           className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25"
