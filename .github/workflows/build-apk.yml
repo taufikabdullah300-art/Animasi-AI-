@@ -5,10 +5,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
-      app_url:
-        description: "URL aplikasi Dongeng Animasi AI yang sudah di-Publish"
+      api_base_url:
+        description: "Opsional: URL backend publik hasil Publish untuk fitur AI online"
         required: false
-        default: "https://ais-pre-kwjoqvx3uths3zxnuzyc2y-988755227097.asia-northeast1.run.app"
+        default: ""
 
 jobs:
   build-apk:
@@ -30,27 +30,18 @@ jobs:
           java-version: "21"
 
       - name: Pasang dependensi web dan build
+        env:
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
-      - name: Pasang Capacitor Android
+      - name: Pasang Capacitor Android dan bungkus dist ke dalam APK
         run: |
           npm install --legacy-peer-deps --no-save @capacitor/core @capacitor/cli @capacitor/android
-          node -e '
-            const fs = require("fs");
-            const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
-            const inputUrl = process.env.INPUT_APP_URL;
-            if (inputUrl && inputUrl.startsWith("https://")) {
-              cfg.server = { ...cfg.server, url: inputUrl };
-            }
-            fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
-          '
           rm -rf android
           npx cap add android
           npx cap sync android
-        env:
-          INPUT_APP_URL: ${{ github.event.inputs.app_url }}
 
       - name: Pasang ikon aplikasi Dongeng Animasi AI
         run: |
@@ -65,6 +56,13 @@ jobs:
             convert public/pwa-maskable-512x512.png -resize "${sz}x${sz}!" "$dir/ic_launcher_round.png"
             convert public/pwa-maskable-512x512.png -resize "${sz}x${sz}!" "$dir/ic_launcher_foreground.png"
           done
+          mkdir -p android/app/src/main/res/values
+          cat > android/app/src/main/res/values/ic_launcher_background.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#6C4CF1</color>
+          </resources>
+          EOF
 
       - name: Siapkan Android SDK dan kompilasi file APK
         working-directory: android

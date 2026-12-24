@@ -29,6 +29,8 @@ import {
 import { sanitizeFolderName } from "../lib/exporter";
 import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+
 interface CreateStoryTabProps {
   initialDraft: StoryFormDraft | null;
   folderSettings: FolderSettings;
@@ -99,12 +101,18 @@ export function CreateStoryTab({
     let lastErr: Error | null = null;
     for (let attempt = 0; attempt <= maxRetry; attempt++) {
       try {
-        const res = await fetch("/api/ai/image", {
+        const res = await fetch(`${API_BASE}/api/ai/image`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const data = await res.json();
+        const text = await res.text();
+        let data: { base64?: string; mimeType?: string; dataUrl?: string; message?: string } = {};
+        try {
+          data = JSON.parse(text);
+        } catch {
+          throw new Error("Server AI belum terhubung pada versi APK offline ini. Pastikan server publik sudah diatur.");
+        }
         if (!res.ok) {
           throw new Error(data.message || "Gagal membuat gambar AI.");
         }
@@ -174,12 +182,26 @@ export function CreateStoryTab({
       // STAGE 1 & 2: AI writes story + splits into scenes following exact formula
       if (!currentMeta || scenes.length === 0) {
         updateProgress(1, 10, "AI sedang menulis cerita anak yang aman dan hangat...");
-        const storyRes = await fetch("/api/ai/story", {
+        const storyRes = await fetch(`${API_BASE}/api/ai/story`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(activeForm),
         });
-        const storyData = await storyRes.json();
+        const storyText = await storyRes.text();
+        let storyData: {
+          message?: string;
+          characterAppearance: string;
+          moralMessage: string;
+          youtubeDescription: string;
+          wordCount: number;
+          sceneDurationSec: number;
+          scenes: Array<Omit<SceneItem, "id">>;
+        };
+        try {
+          storyData = JSON.parse(storyText);
+        } catch {
+          throw new Error("Server AI belum terhubung pada versi APK offline ini. Cerita contoh Miko tetap bisa diputar offline, atau isi URL server publik saat build APK untuk membuat cerita AI baru.");
+        }
         if (!storyRes.ok) {
           throw new Error(storyData.message || "Gagal membuat naskah cerita AI.");
         }
@@ -270,7 +292,7 @@ export function CreateStoryTab({
             `Membuat suara narator adegan ${i + 1} dari ${scenes.length}...`
           );
           try {
-            const ttsRes = await fetch("/api/ai/tts", {
+            const ttsRes = await fetch(`${API_BASE}/api/ai/tts`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ text: scenes[i].narration }),
