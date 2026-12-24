@@ -125,27 +125,41 @@ function getDurationPlan(durationSec: number) {
   return { durationSec: sec, sceneDurationSec, sceneCount, totalWords, wordsPerScene };
 }
 
-function mapGeminiError(err: unknown): { status: number; code: string; message: string } {
+function mapGeminiError(
+  err: unknown,
+  stageLabel = "AI"
+): { status: number; code: string; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
-  if (lower.includes("api_key_invalid") || lower.includes("permission_denied") || lower.includes("403")) {
+  if (
+    lower.includes("api_key_invalid") ||
+    lower.includes("permission_denied") ||
+    lower.includes("403")
+  ) {
     return {
       status: 403,
       code: "API_KEY_INVALID",
-      message: "Kunci AI belum tersedia atau tidak aktif. Periksa pengaturan kunci API di panel Settings > Secrets.",
+      message: `Kunci AI belum aktif atau tidak valid pada ${stageLabel}. Periksa kunci API di panel Settings > Secrets lalu Republish.`,
     };
   }
-  if (lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("429")) {
+  if (
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("429")
+  ) {
+    const isImage = stageLabel.toLowerCase().includes("gambar");
     return {
       status: 429,
       code: "RESOURCE_EXHAUSTED",
-      message: "Kuota AI sedang penuh atau model gambar memerlukan kunci API berbayar. Coba lagi sebentar atau periksa Settings > Secrets.",
+      message: isImage
+        ? "Pembuatan gambar AI (gemini-3.1-flash-lite-image) membutuhkan kunci API berbayar (Billing aktif) di Settings > Secrets, lalu klik Republish."
+        : `Kuota ${stageLabel} sedang penuh / batas gratis tercapai. Tunggu 1 menit lalu coba lagi, atau pilih kunci API berbayar di Settings > Secrets lalu Republish.`,
     };
   }
   return {
     status: 502,
     code: "UPSTREAM_ERROR",
-    message: `Layanan AI sedang mengalami kendala: ${raw.slice(0, 180)}`,
+    message: `Layanan ${stageLabel} mengalami kendala: ${raw.slice(0, 180)}`,
   };
 }
 
@@ -241,12 +255,17 @@ app.post("/api/ai/story", async (req, res) => {
         .filter(Boolean)
         .join("\n");
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: promptText,
-        system_instruction:
-          "Anda adalah penulis buku cerita anak profesional Indonesia. Tulis kalimat pendek, jelas, hangat, ramah dibacakan suara narator pelan untuk anak-anak. Patuhi struktur JSON persis seperti skema.",
-        store: false,
+      let interaction;
+      const storyModels = ["gemini-helium", "gemini-3.5-flash-lite"];
+      let lastStoryErr: unknown = null;
+      for (let mIdx = 0; mIdx < storyModels.length; mIdx++) {
+        try {
+          interaction = await ai.interactions.create({
+            model: storyModels[mIdx],
+            input: promptText,
+            system_instruction:
+              "Anda adalah penulis buku cerita anak profesional Indonesia. Tulis kalimat pendek, jelas, hangat, ramah dibacakan suara narator pelan untuk anak-anak. Patuhi struktur JSON persis seperti skema.",
+            store: false,
         response_format: {
           type: "text",
           mime_type: "application/json",
@@ -299,6 +318,18 @@ app.post("/api/ai/story", async (req, res) => {
           },
         },
       });
+          break;
+        } catch (err) {
+          lastStoryErr = err;
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          if (mIdx < storyModels.length - 1 && (msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted"))) {
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!interaction) throw lastStoryErr || new Error("Respons cerita AI gagal.");
 
       const rawJson = interaction.output_text?.trim();
       if (!rawJson) {
@@ -366,7 +397,7 @@ app.post("/api/ai/story", async (req, res) => {
       scenes: allScenes,
     });
   } catch (err) {
-    const mapped = mapGeminiError(err);
+    const mapped = mapGeminiError(err, "penulisan cerita");
     res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
   }
 });
@@ -438,7 +469,7 @@ app.post("/api/ai/image", async (req, res) => {
       dataUrl: `data:${mimeType};base64,${img.data}`,
     });
   } catch (err) {
-    const mapped = mapGeminiError(err);
+    const mapped = mapGeminiError(err, "pembuatan gambar");
     res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
   }
 });

@@ -22,6 +22,7 @@ import {
 import {
   APP_ICON_URL,
   DURATION_OPTIONS,
+  MIKO_IMAGES,
   RANDOM_STORY_IDEAS,
   calculateStoryPlan,
   formatIndonesianNumber,
@@ -124,6 +125,57 @@ export function CreateStoryTab({
     } finally {
       setCheckingServer(false);
     }
+  };
+
+  const handleFinishWithBuiltInArt = async () => {
+    if (!checkpoint?.storyMeta || checkpoint.scenes.length === 0) return;
+    const pool = [
+      MIKO_IMAGES.scene1,
+      MIKO_IMAGES.scene2,
+      MIKO_IMAGES.scene3,
+      MIKO_IMAGES.scene4,
+      MIKO_IMAGES.scene5,
+    ];
+    const activeForm = checkpoint.form;
+    const currentPlan = calculateStoryPlan(activeForm.durationSec);
+    const enrichedScenes: SceneItem[] = checkpoint.scenes.map((sc, i) => ({
+      ...sc,
+      imageUrl: sc.imageUrl || pool[i % pool.length],
+    }));
+
+    const createdAt = new Date().toISOString();
+    const folderName = sanitizeFolderName(activeForm.title, createdAt);
+    const newStory: StoryItem = {
+      id: checkpoint.id,
+      title: activeForm.title.trim(),
+      mainCharacter: activeForm.mainCharacter.trim(),
+      characterAppearance: checkpoint.storyMeta.characterAppearance,
+      ageGroup: activeForm.ageGroup,
+      durationSec: activeForm.durationSec,
+      sceneDurationSec: checkpoint.storyMeta.sceneDurationSec,
+      artStyle: activeForm.artStyle,
+      moralMessage: checkpoint.storyMeta.moralMessage,
+      youtubeDescription: checkpoint.storyMeta.youtubeDescription,
+      wordCount: checkpoint.storyMeta.wordCount,
+      coverUrl: enrichedScenes[0]?.imageUrl || APP_ICON_URL,
+      characterSheetUrl: APP_ICON_URL,
+      scenes: enrichedScenes,
+      createdAt,
+      folderName,
+      folderLocation: folderSettings.activeFolderPath,
+      estimatedSizeMb: currentPlan.estimatedSizeMb,
+      isFavorite: false,
+    };
+
+    await saveStory(newStory);
+    saveCheckpoint(null);
+    setCheckpoint(null);
+    setErrorBanner("");
+    setStage(6);
+    setPercent(100);
+    setStatusMessage("Cerita selesai disimpan dengan ilustrasi bawaan (gratis)!");
+    setFinishedStory(newStory);
+    onStoryCreated(newStory);
   };
 
   useEffect(() => {
@@ -511,6 +563,16 @@ export function CreateStoryTab({
               </button>
             ) : (
               <>
+                {checkpoint?.storyMeta && checkpoint.scenes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleFinishWithBuiltInArt}
+                    className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[15px] font-bold text-white hover:bg-[#5436D6]"
+                  >
+                    <Sparkles className="h-5 w-5" />
+                    <span>Lanjutkan dengan Ilustrasi Bawaan (Gratis)</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => runPipeline(checkpoint)}
