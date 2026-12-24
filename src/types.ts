@@ -10,6 +10,8 @@ export type ExportQuality = "720p" | "1080p";
 
 export type ExportAspect = "16:9" | "9:16" | "1:1";
 
+export type TargetPlatform = "wa_status" | "youtube_shorts" | "youtube_video" | "feed_square";
+
 export type SceneRole = "Pembuka" | "Masalah" | "Usaha" | "Penyelesaian" | "Pesan Moral";
 
 export interface LocalAccount {
@@ -70,6 +72,8 @@ export interface StoryItem {
   estimatedSizeMb: number;
   isFavorite: boolean;
   isSample?: boolean;
+  targetPlatform?: TargetPlatform;
+  targetAspect?: ExportAspect;
 }
 
 export interface StoryFormDraft {
@@ -79,6 +83,8 @@ export interface StoryFormDraft {
   durationSec: number;
   artStyle: ArtStyle;
   moralMessage: string;
+  targetPlatform?: TargetPlatform;
+  targetAspect?: ExportAspect;
 }
 
 export interface GenerationCheckpoint {

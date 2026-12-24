@@ -180,12 +180,23 @@ app.post("/api/ai/story", async (req, res) => {
       return;
     }
 
-    const { title, mainCharacter, ageGroup, durationSec, artStyle, moralMessage } = req.body ?? {};
+    const {
+      title,
+      mainCharacter,
+      ageGroup,
+      durationSec,
+      artStyle,
+      moralMessage,
+      targetPlatform,
+      targetAspect,
+    } = req.body ?? {};
     const cleanTitle = String(title ?? "").trim().slice(0, 160);
     const cleanChar = String(mainCharacter ?? "").trim().slice(0, 140);
     const cleanAge = String(ageGroup ?? "6-8 tahun").trim();
     const cleanStyle = String(artStyle ?? "Kartun 2D").trim();
     const cleanMoral = String(moralMessage ?? "").trim().slice(0, 200);
+    const cleanPlatform = String(targetPlatform ?? "").trim();
+    const cleanAspect = String(targetAspect ?? (cleanPlatform === "wa_status" || cleanPlatform === "youtube_shorts" ? "9:16" : cleanPlatform === "feed_square" ? "1:1" : "16:9")).trim();
 
     if (!cleanTitle || !cleanChar) {
       res.status(400).json({ message: "Judul cerita dan karakter utama wajib diisi." });
@@ -193,12 +204,28 @@ app.post("/api/ai/story", async (req, res) => {
     }
 
     const plan = getDurationPlan(Number(durationSec));
-    const slots: SceneSlot[] = Array.from({ length: plan.sceneCount }, (_, idx) => ({
-      sceneNumber: idx + 1,
-      role: getSceneRoleForCount(idx + 1, plan.sceneCount),
-      targetWords: plan.wordsPerScene,
-      durationSec: plan.sceneDurationSec,
-    }));
+    const exactSceneSec = Number((plan.durationSec / plan.sceneCount).toFixed(2));
+    let remainingSec = plan.durationSec;
+    const slots: SceneSlot[] = Array.from({ length: plan.sceneCount }, (_, idx) => {
+      const isLastSlot = idx === plan.sceneCount - 1;
+      const slotDur = isLastSlot ? Number(Math.max(1, remainingSec).toFixed(2)) : exactSceneSec;
+      remainingSec = Math.max(0, remainingSec - slotDur);
+      return {
+        sceneNumber: idx + 1,
+        role: getSceneRoleForCount(idx + 1, plan.sceneCount),
+        targetWords: Math.max(7, Math.round(slotDur * 2.15)),
+        durationSec: slotDur,
+      };
+    });
+
+    const platformGuide =
+      cleanPlatform === "wa_status"
+        ? `Target platform: Status WhatsApp (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
+        : cleanPlatform === "youtube_shorts"
+        ? `Target platform: YouTube Shorts / Reels (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
+        : cleanPlatform === "feed_square"
+        ? `Target platform: Postingan Feed IG/FB (kotak ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
+        : `Target platform: Video YouTube (layar lebar ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`;
 
     const batchSize = plan.sceneCount <= 23 ? plan.sceneCount : 20;
     const allScenes: Array<{
@@ -239,14 +266,16 @@ app.post("/api/ai/story", async (req, res) => {
         `Kelompok umur anak: ${cleanAge}`,
         `Gaya gambar: ${cleanStyle} (${styleDesc})`,
         `Total durasi video: ${plan.durationSec} detik (${plan.sceneCount} adegan, target total ~${plan.totalWords} kata narasi).`,
+        platformGuide,
+        `ATURAN SINKRONISASI NARASI: Panjang narasi Bahasa Indonesia harus selesai dibacakan secara santai tepat sesuai durasi setiap adegan (maksimal 2.2 kata per detik) agar TIDAK terpotong saat slide gambar berganti. Kalimat dialog maksimal 8 kata pendek.`,
         cleanMoral
           ? `Pesan moral yang harus disampaikan di akhir: "${cleanMoral}"`
           : `Buat satu pesan moral positif yang sesuai untuk anak-anak di akhir cerita.`,
         prevSummary,
         `Kerjakan HANYA adegan berikut ini (jumlah ${batch.length} adegan):`,
-        batch.map((s) => `- Adegan ${s.sceneNumber} | Fungsi: ${s.role} | Target kata narasi: ~${s.targetWords} kata`).join("\n"),
+        batch.map((s) => `- Adegan ${s.sceneNumber} | Fungsi: ${s.role} | Durasi: ${s.durationSec} detik | Target narasi: ~${s.targetWords} kata (maks ${s.targetWords + 2} kata)`).join("\n"),
         `ATURAN WAJIB KEAMANAN ANAK: Dilarang keras kekerasan sadis, darah, kata kasar, horor menakutkan, bullying kejam, atau hal dewasa.`,
-        `ATURAN GAMBAR: Untuk setiap adegan, tulis "imagePrompt" dalam Bahasa Inggris yang detail untuk generator gambar AI: karakter utama besar dan mudah dilihat anak, konsisten dengan ciri fisik karakter utama, latar Indonesia/hangat sesuai cerita, TANPA teks acak, TANPA watermark, TANPA gelembung dialog.`,
+        `ATURAN GAMBAR: Untuk setiap adegan, tulis "imagePrompt" dalam Bahasa Inggris yang detail untuk komposisi ${cleanAspect}: karakter utama besar di tengah area aman, konsisten dengan ciri fisik karakter utama, latar Indonesia/hangat sesuai cerita, TANPA teks acak, TANPA watermark, TANPA gelembung dialog.`,
         isFirst
           ? `Tulis juga "characterAppearance" (Bahasa Inggris, deskripsi visual konsisten 1 kalimat: bentuk, warna rambut/bulu, pakaian, aksesoris khas karakter utama) dan "youtubeDescription" (Bahasa Indonesia ramah orang tua).`
           : "",

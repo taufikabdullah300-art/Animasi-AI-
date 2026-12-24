@@ -102,6 +102,7 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.database.Cursor;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
@@ -124,8 +125,13 @@ jobs:
           import org.json.JSONObject;
 
           import java.io.File;
+          import java.io.FileInputStream;
           import java.io.FileOutputStream;
+          import java.io.InputStream;
           import java.io.OutputStream;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
 
           public class MainActivity extends BridgeActivity {
               private static final int REQ_PICK_FOLDER = 9101;
@@ -272,13 +278,56 @@ jobs:
                       });
                   }
 
-                  @JavascriptInterface
-                  public boolean saveFileToFolder(String folderName, String fileName, String base64Data, String mimeType) {
-                      try {
-                          byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                          String safeFolder = (folderName == null || folderName.isEmpty()) ? "Dongeng" : folderName.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+                  private final Map<String, PendingSave> pendingSaves = new HashMap<>();
+                  private final Map<String, File> pendingShares = new HashMap<>();
 
-                          // 1. Save into SAF user-selected folder if available
+                  private static class PendingSave {
+                      final File tempFile;
+                      final String folderName;
+                      final String fileName;
+                      final String mimeType;
+                      PendingSave(File tempFile, String folderName, String fileName, String mimeType) {
+                          this.tempFile = tempFile;
+                          this.folderName = folderName;
+                          this.fileName = fileName;
+                          this.mimeType = mimeType;
+                      }
+                  }
+
+                  private void deleteExistingSafDoc(Uri treeUri, String treeDocId, String displayName) {
+                      Cursor cursor = null;
+                      try {
+                          Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+                          String[] projection = new String[] {
+                              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                          };
+                          cursor = getContentResolver().query(childrenUri, projection, null, null, null);
+                          if (cursor != null) {
+                              while (cursor.moveToNext()) {
+                                  String docId = cursor.getString(0);
+                                  String name = cursor.getString(1);
+                                  if (displayName.equals(name)) {
+                                      Uri existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                                      try {
+                                          DocumentsContract.deleteDocument(getContentResolver(), existingUri);
+                                      } catch (Exception ignored) {}
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (cursor != null) cursor.close();
+                      }
+                  }
+
+                  private boolean writeStreamToDestination(String folderName, String fileName, String mimeType, InputStream in) {
+                      try {
+                          String safeFolder = (folderName == null || folderName.isEmpty()) ? "Dongeng" : folderName.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+                          String safeMime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+                          byte[] buffer = new byte[8192];
+
+                          // 1. Save into SAF user-selected folder if available (replacing duplicate name)
                           SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                           String savedTree = prefs.getString(KEY_TREE_URI, "");
                           if (!savedTree.isEmpty()) {
@@ -286,10 +335,19 @@ jobs:
                                   Uri treeUri = Uri.parse(savedTree);
                                   String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
                                   Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
-                                  Uri docUri = DocumentsContract.createDocument(getContentResolver(), parentUri, mimeType, safeFolder + "_" + fileName);
+                                  String targetName = safeFolder + "_" + fileName;
+                                  deleteExistingSafDoc(treeUri, treeDocId, targetName);
+                                  Uri docUri = DocumentsContract.createDocument(getContentResolver(), parentUri, safeMime, targetName);
                                   if (docUri != null) {
                                       try (OutputStream os = getContentResolver().openOutputStream(docUri)) {
-                                          if (os != null) { os.write(bytes); os.flush(); return true; }
+                                          if (os != null) {
+                                              int n;
+                                              while ((n = in.read(buffer)) != -1) {
+                                                  os.write(buffer, 0, n);
+                                              }
+                                              os.flush();
+                                              return true;
+                                          }
                                       }
                                   }
                               } catch (Exception ignored) {}
@@ -300,14 +358,14 @@ jobs:
                               ContentResolver resolver = getContentResolver();
                               ContentValues values = new ContentValues();
                               values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-                              values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                              values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
 
                               Uri collection;
                               String relPath;
-                              if (mimeType.startsWith("video/")) {
+                              if (safeMime.startsWith("video/")) {
                                   collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
                                   relPath = Environment.DIRECTORY_MOVIES + "/DongengAnimasiAI/" + safeFolder;
-                              } else if (mimeType.startsWith("image/")) {
+                              } else if (safeMime.startsWith("image/")) {
                                   collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
                                   relPath = Environment.DIRECTORY_PICTURES + "/DongengAnimasiAI/" + safeFolder;
                               } else {
@@ -318,7 +376,14 @@ jobs:
                               Uri itemUri = resolver.insert(collection, values);
                               if (itemUri != null) {
                                   try (OutputStream os = resolver.openOutputStream(itemUri)) {
-                                      if (os != null) { os.write(bytes); os.flush(); return true; }
+                                      if (os != null) {
+                                          int n;
+                                          while ((n = in.read(buffer)) != -1) {
+                                              os.write(buffer, 0, n);
+                                          }
+                                          os.flush();
+                                          return true;
+                                      }
                                   }
                               }
                           } else {
@@ -326,7 +391,10 @@ jobs:
                               if (!dir.exists()) dir.mkdirs();
                               File out = new File(dir, fileName);
                               try (FileOutputStream fos = new FileOutputStream(out)) {
-                                  fos.write(bytes);
+                                  int n;
+                                  while ((n = in.read(buffer)) != -1) {
+                                      fos.write(buffer, 0, n);
+                                  }
                                   fos.flush();
                                   return true;
                               }
@@ -338,20 +406,88 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  public void shareContent(String targetPackage, String platformLabel, String title, String text, String base64Data, String fileName, String mimeType) {
+                  public String beginSaveFile(String folderName, String fileName, String mimeType) {
+                      try {
+                          File dir = new File(getCacheDir(), "pending_saves");
+                          if (!dir.exists()) dir.mkdirs();
+                          String id = UUID.randomUUID().toString();
+                          File tmp = new File(dir, id + ".bin");
+                          synchronized (pendingSaves) {
+                              pendingSaves.put(id, new PendingSave(tmp, folderName, fileName, mimeType));
+                          }
+                          return id;
+                      } catch (Exception e) {
+                          return "";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean appendSaveFileChunk(String sessionId, String base64Chunk) {
+                      PendingSave session;
+                      synchronized (pendingSaves) {
+                          session = pendingSaves.get(sessionId);
+                      }
+                      if (session == null) return false;
+                      try {
+                          byte[] chunk = Base64.decode(base64Chunk, Base64.DEFAULT);
+                          try (FileOutputStream fos = new FileOutputStream(session.tempFile, true)) {
+                              fos.write(chunk);
+                              fos.flush();
+                          }
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean finishSaveFile(String sessionId) {
+                      PendingSave session;
+                      synchronized (pendingSaves) {
+                          session = pendingSaves.remove(sessionId);
+                      }
+                      if (session == null || !session.tempFile.exists()) return false;
+                      boolean ok = false;
+                      try (FileInputStream fis = new FileInputStream(session.tempFile)) {
+                          ok = writeStreamToDestination(session.folderName, session.fileName, session.mimeType, fis);
+                      } catch (Exception ignored) {
+                      } finally {
+                          // Always clean temp cache file
+                          session.tempFile.delete();
+                      }
+                      return ok;
+                  }
+
+                  @JavascriptInterface
+                  public boolean saveFileToFolder(String folderName, String fileName, String base64Data, String mimeType) {
+                      try {
+                          byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                          File dir = new File(getCacheDir(), "pending_saves");
+                          if (!dir.exists()) dir.mkdirs();
+                          File tmp = new File(dir, UUID.randomUUID().toString() + ".bin");
+                          try {
+                              try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                  fos.write(bytes);
+                                  fos.flush();
+                              }
+                              try (FileInputStream fis = new FileInputStream(tmp)) {
+                                  return writeStreamToDestination(folderName, fileName, mimeType, fis);
+                              }
+                          } finally {
+                              tmp.delete();
+                          }
+                      } catch (Exception e) {
+                          showToast("Gagal menyimpan " + fileName);
+                      }
+                      return false;
+                  }
+
+                  private void launchShareIntent(String targetPackage, String platformLabel, String title, String text, File fileToShare, String mimeType) {
                       runOnUiThread(() -> {
                           try {
                               Intent intent = new Intent(Intent.ACTION_SEND);
-                              if (base64Data != null && !base64Data.isEmpty() && fileName != null && !fileName.isEmpty()) {
-                                  byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                                  File sharedDir = new File(getCacheDir(), "shared");
-                                  if (!sharedDir.exists()) sharedDir.mkdirs();
-                                  File outFile = new File(sharedDir, fileName);
-                                  try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                                      fos.write(bytes);
-                                      fos.flush();
-                                  }
-                                  Uri fileUri = FileProvider.getUriForFile(ctx, getPackageName() + ".fileprovider", outFile);
+                              if (fileToShare != null && fileToShare.exists()) {
+                                  Uri fileUri = FileProvider.getUriForFile(ctx, getPackageName() + ".fileprovider", fileToShare);
                                   intent.setType((mimeType == null || mimeType.isEmpty()) ? "*/*" : mimeType);
                                   intent.putExtra(Intent.EXTRA_STREAM, fileUri);
                                   intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -385,6 +521,74 @@ jobs:
                               Toast.makeText(ctx, "Gagal membuka menu berbagi: " + e.getMessage(), Toast.LENGTH_LONG).show();
                           }
                       });
+                  }
+
+                  @JavascriptInterface
+                  public String beginShareFile(String fileName) {
+                      try {
+                          File sharedDir = new File(getCacheDir(), "shared");
+                          if (!sharedDir.exists()) sharedDir.mkdirs();
+                          String safeName = (fileName == null || fileName.isEmpty()) ? "dongeng.mp4" : fileName.replaceAll("[^a-zA-Z0-9._\\-]", "_");
+                          File outFile = new File(sharedDir, safeName);
+                          if (outFile.exists()) outFile.delete();
+                          String id = UUID.randomUUID().toString();
+                          synchronized (pendingShares) {
+                              pendingShares.put(id, outFile);
+                          }
+                          return id;
+                      } catch (Exception e) {
+                          return "";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean appendShareFileChunk(String sessionId, String base64Chunk) {
+                      File outFile;
+                      synchronized (pendingShares) {
+                          outFile = pendingShares.get(sessionId);
+                      }
+                      if (outFile == null) return false;
+                      try {
+                          byte[] chunk = Base64.decode(base64Chunk, Base64.DEFAULT);
+                          try (FileOutputStream fos = new FileOutputStream(outFile, true)) {
+                              fos.write(chunk);
+                              fos.flush();
+                          }
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean finishShareFile(String sessionId, String targetPackage, String platformLabel, String title, String text, String mimeType) {
+                      File outFile;
+                      synchronized (pendingShares) {
+                          outFile = pendingShares.remove(sessionId);
+                      }
+                      if (outFile == null || !outFile.exists()) return false;
+                      launchShareIntent(targetPackage, platformLabel, title, text, outFile, mimeType);
+                      return true;
+                  }
+
+                  @JavascriptInterface
+                  public void shareContent(String targetPackage, String platformLabel, String title, String text, String base64Data, String fileName, String mimeType) {
+                      try {
+                          File outFile = null;
+                          if (base64Data != null && !base64Data.isEmpty() && fileName != null && !fileName.isEmpty()) {
+                              byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                              File sharedDir = new File(getCacheDir(), "shared");
+                              if (!sharedDir.exists()) sharedDir.mkdirs();
+                              outFile = new File(sharedDir, fileName);
+                              try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                  fos.write(bytes);
+                                  fos.flush();
+                              }
+                          }
+                          launchShareIntent(targetPackage, platformLabel, title, text, outFile, mimeType);
+                      } catch (Exception e) {
+                          showToast("Gagal membuka menu berbagi: " + e.getMessage());
+                      }
                   }
               }
           }

@@ -1,4 +1,4 @@
-import { StoryFormDraft, StoryItem } from "../types";
+import { ExportAspect, ExportQuality, StoryFormDraft, StoryItem, TargetPlatform } from "../types";
 
 export const APP_ICON_URL = "/src/assets/images/app_icon_1798114264166.jpg";
 
@@ -9,6 +9,69 @@ export const MIKO_IMAGES = {
   scene4: "/src/assets/images/miko_scene_4_1798114267319.jpg",
   scene5: "/src/assets/images/miko_scene_5_1798114267457.jpg",
 };
+
+export interface PlatformPreset {
+  id: TargetPlatform;
+  label: string;
+  shortLabel: string;
+  aspect: ExportAspect;
+  defaultDurationSec: number;
+  recommendedDurations: number[];
+  maxDurationSec?: number;
+  note: string;
+}
+
+export const PLATFORM_PRESETS: PlatformPreset[] = [
+  {
+    id: "wa_status",
+    label: "Status WA",
+    shortLabel: "Status WA",
+    aspect: "9:16",
+    defaultDurationSec: 30,
+    recommendedDurations: [30],
+    maxDurationSec: 30,
+    note: "Cerita, narasi, subtitle, dan slide pas 30 detik (layar vertikal).",
+  },
+  {
+    id: "youtube_shorts",
+    label: "YouTube Shorts / Reels",
+    shortLabel: "Shorts / Reels",
+    aspect: "9:16",
+    defaultDurationSec: 60,
+    recommendedDurations: [30, 60],
+    maxDurationSec: 60,
+    note: "Layar vertikal dengan area aman teks di atas tombol Reels/Shorts.",
+  },
+  {
+    id: "youtube_video",
+    label: "YouTube Video",
+    shortLabel: "YouTube",
+    aspect: "16:9",
+    defaultDurationSec: 180,
+    recommendedDurations: [60, 180, 300, 600, 1200],
+    note: "Layar lebar HD/Full HD, narasi & perpindahan slide sinkron penuh.",
+  },
+  {
+    id: "feed_square",
+    label: "Feed / Postingan",
+    shortLabel: "Postingan",
+    aspect: "1:1",
+    defaultDurationSec: 60,
+    recommendedDurations: [30, 60],
+    note: "Format kotak rapi untuk postingan Instagram & Facebook.",
+  },
+];
+
+export function getPlatformPreset(id?: TargetPlatform): PlatformPreset {
+  return PLATFORM_PRESETS.find((p) => p.id === id) || PLATFORM_PRESETS[2];
+}
+
+export function getResolutionLabel(quality: ExportQuality, aspect: ExportAspect): string {
+  const base = quality === "1080p" ? 1080 : 720;
+  if (aspect === "9:16") return `${base}×${Math.round((base * 16) / 9)}`;
+  if (aspect === "1:1") return `${base}×${base}`;
+  return `${Math.round((base * 16) / 9)}×${base}`;
+}
 
 export const DURATION_OPTIONS = [
   { seconds: 30, label: "30 detik", sceneSec: 5 },

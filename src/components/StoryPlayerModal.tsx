@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { StoryItem } from "../types";
+import { getPlatformPreset } from "../lib/constants";
 
 interface StoryPlayerModalProps {
   story: StoryItem;
@@ -130,14 +131,20 @@ export function StoryPlayerModal({
     };
   }, [sceneIdx, isPlaying, isEnded, isMuted, currentScene]);
 
-  // Scene progression timer synced with approximate duration
+  // Scene progression timer synced exactly with scene duration & recorded narration audio
   useEffect(() => {
     if (!isPlaying || isEnded || !currentScene) return;
-    const durationMs = Math.max(4500, (currentScene.durationSec || story.sceneDurationSec || 5) * 1000);
+    const rawSec = Number(currentScene.durationSec) || Number(story.sceneDurationSec) || 5;
+    const durationMs = Math.max(2000, rawSec * 1000);
     const startedAt = Date.now() - sceneProgress * durationMs;
 
     const tick = window.setInterval(() => {
-      const p = Math.min(1, (Date.now() - startedAt) / durationMs);
+      const audioEl = audioElRef.current;
+      const audioActive = Boolean(audioEl && !audioEl.paused && !audioEl.ended && audioEl.duration > 0);
+      const effectiveDurationMs =
+        audioActive && audioEl ? Math.max(durationMs, (audioEl.duration + 0.25) * 1000) : durationMs;
+
+      const p = Math.min(1, (Date.now() - startedAt) / effectiveDurationMs);
       setSceneProgress(p);
       if (p >= 1) {
         clearInterval(tick);
@@ -192,6 +199,9 @@ export function StoryPlayerModal({
           </p>
           <p className="text-[13px] text-[#FFC93D] font-bold tabular-nums">
             Adegan {sceneIdx + 1} dari {story.scenes.length} · {currentScene?.role}
+            {story.targetPlatform
+              ? ` · ${getPlatformPreset(story.targetPlatform).shortLabel} (${story.targetAspect || getPlatformPreset(story.targetPlatform).aspect})`
+              : ""}
           </p>
         </div>
 

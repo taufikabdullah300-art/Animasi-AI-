@@ -9,6 +9,16 @@ export interface DongengNativeAPI {
     fileName: string,
     mimeType: string
   ) => void;
+  beginShareFile?: (fileName: string) => string;
+  appendShareFileChunk?: (sessionId: string, base64Chunk: string) => boolean;
+  finishShareFile?: (
+    sessionId: string,
+    targetPackage: string,
+    platformLabel: string,
+    title: string,
+    text: string,
+    mimeType: string
+  ) => boolean;
   pickFolder?: () => void;
   getActiveFolder?: () => string;
   openFolder?: (folderName: string) => void;
@@ -18,6 +28,9 @@ export interface DongengNativeAPI {
     base64Data: string,
     mimeType: string
   ) => boolean;
+  beginSaveFile?: (folderName: string, fileName: string, mimeType: string) => string;
+  appendSaveFileChunk?: (sessionId: string, base64Chunk: string) => boolean;
+  finishSaveFile?: (sessionId: string) => boolean;
   showToast?: (message: string) => void;
 }
 
@@ -51,6 +64,9 @@ export function getPlatformPackage(platform: string): string {
   }
 }
 
+// Multiple of 3 bytes (~256 KB) so base64 chunks never introduce mid-stream padding
+const CHUNK_SIZE_BYTES = 3 * 87381;
+
 export async function blobToBase64Pure(blob: Blob): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -64,6 +80,18 @@ export async function blobToBase64Pure(blob: Blob): Promise<string> {
   });
 }
 
+async function streamBlobChunks(
+  blob: Blob,
+  sendChunk: (base64Chunk: string) => boolean
+): Promise<boolean> {
+  for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE_BYTES) {
+    const slice = blob.slice(offset, Math.min(offset + CHUNK_SIZE_BYTES, blob.size));
+    const b64 = await blobToBase64Pure(slice);
+    if (!sendChunk(b64)) return false;
+  }
+  return true;
+}
+
 export async function nativeShareContent(options: {
   platform: string;
   title: string;
@@ -72,10 +100,37 @@ export async function nativeShareContent(options: {
   fileName?: string;
   mimeType?: string;
 }): Promise<boolean> {
-  if (!window.DongengNative?.shareContent) return false;
+  const native = window.DongengNative;
+  if (!native) return false;
   const pkg = getPlatformPackage(options.platform);
+
+  if (
+    options.blob &&
+    options.fileName &&
+    options.blob.size > CHUNK_SIZE_BYTES &&
+    native.beginShareFile &&
+    native.appendShareFileChunk &&
+    native.finishShareFile
+  ) {
+    const sessionId = native.beginShareFile(options.fileName);
+    if (!sessionId) return false;
+    const ok = await streamBlobChunks(options.blob, (chunk) =>
+      native.appendShareFileChunk!(sessionId, chunk)
+    );
+    if (!ok) return false;
+    return native.finishShareFile(
+      sessionId,
+      pkg,
+      options.platform,
+      options.title,
+      options.text,
+      options.mimeType || ""
+    );
+  }
+
+  if (!native.shareContent) return false;
   const b64 = options.blob ? await blobToBase64Pure(options.blob) : "";
-  window.DongengNative.shareContent(
+  native.shareContent(
     pkg,
     options.platform,
     options.title,
@@ -118,7 +173,25 @@ export async function nativeSaveFile(
   blob: Blob,
   mimeType: string
 ): Promise<boolean> {
-  if (!window.DongengNative?.saveFileToFolder) return false;
+  const native = window.DongengNative;
+  if (!native) return false;
+
+  if (
+    blob.size > CHUNK_SIZE_BYTES &&
+    native.beginSaveFile &&
+    native.appendSaveFileChunk &&
+    native.finishSaveFile
+  ) {
+    const sessionId = native.beginSaveFile(folderName, fileName, mimeType);
+    if (!sessionId) return false;
+    const ok = await streamBlobChunks(blob, (chunk) =>
+      native.appendSaveFileChunk!(sessionId, chunk)
+    );
+    if (!ok) return false;
+    return native.finishSaveFile(sessionId);
+  }
+
+  if (!native.saveFileToFolder) return false;
   const b64 = await blobToBase64Pure(blob);
-  return window.DongengNative.saveFileToFolder(folderName, fileName, b64, mimeType);
+  return native.saveFileToFolder(folderName, fileName, b64, mimeType);
 }

@@ -19,6 +19,11 @@ import {
   sanitizeFolderName,
   triggerDownload,
 } from "../lib/exporter";
+import {
+  formatDurationLabel,
+  getPlatformPreset,
+  getResolutionLabel,
+} from "../lib/constants";
 import { isNativeAndroid, nativeSaveFile, nativeShareContent } from "../lib/nativeBridge";
 
 interface ShareAndExportModalProps {
@@ -40,15 +45,62 @@ export function ShareAndExportModal({
   const [ytDesc, setYtDesc] = useState(story.youtubeDescription || caption);
   const [shareItemType, setShareItemType] = useState<"video" | "pdf" | "cover">("video");
 
+  const initialAspect: ExportAspect =
+    story.targetAspect || (story.targetPlatform ? getPlatformPreset(story.targetPlatform).aspect : "16:9");
   const [quality, setQuality] = useState<ExportQuality>("720p");
-  const [aspect, setAspect] = useState<ExportAspect>("16:9");
+  const [aspect, setAspect] = useState<ExportAspect>(initialAspect);
+  const [fitTo30Sec, setFitTo30Sec] = useState<boolean>(
+    story.targetPlatform === "wa_status" || (initialAspect === "9:16" && story.durationSec <= 30)
+  );
   const [isRendering, setIsRendering] = useState(false);
   const [renderPercent, setRenderPercent] = useState(0);
   const [renderLabel, setRenderLabel] = useState("");
   const [statusNote, setStatusNote] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const videoCacheRef = useRef<{
+    key: string;
+    result: {
+      blob: Blob;
+      ext: "mp4" | "webm";
+      mimeType: string;
+      durationSec: number;
+      sceneDurs: number[];
+    };
+  } | null>(null);
 
-  const estimatedMb = estimateVideoSizeMb(story.durationSec, quality, aspect);
+  const effectiveDurationSec =
+    fitTo30Sec && story.durationSec > 30 ? 30 : story.durationSec;
+  const estimatedMb = estimateVideoSizeMb(effectiveDurationSec, quality, aspect);
+  const resLabel = getResolutionLabel(quality, aspect);
+
+  const getOrRenderVideo = async (
+    signal: AbortSignal
+  ): Promise<{
+    blob: Blob;
+    ext: "mp4" | "webm";
+    mimeType: string;
+    durationSec: number;
+    sceneDurs: number[];
+  }> => {
+    const maxDur = fitTo30Sec && story.durationSec > 30 ? 30 : undefined;
+    const cacheKey = `${story.id}_${quality}_${aspect}_${maxDur || "full"}`;
+    if (videoCacheRef.current?.key === cacheKey) {
+      return videoCacheRef.current.result;
+    }
+    const video = await renderStoryVideoBlob({
+      story,
+      quality,
+      aspect,
+      maxTotalDurationSec: maxDur,
+      signal,
+      onProgress: (pct, lbl) => {
+        setRenderPercent(pct);
+        setRenderLabel(lbl);
+      },
+    });
+    videoCacheRef.current = { key: cacheKey, result: video };
+    return video;
+  };
 
   const copyText = async (txt: string, label: string) => {
     try {
@@ -113,12 +165,22 @@ export function ShareAndExportModal({
           fileName = `${folder}.jpg`;
           mimeType = "image/jpeg";
         } else {
-          // For video share, render video first if user tapped Video, or share cover+caption immediately if they cancel
-          setStatusNote(`Menyiapkan sampul & teks untuk ${platform}...`);
-          const res = await fetch(story.coverUrl);
-          blob = await res.blob();
-          fileName = `${folder}.jpg`;
-          mimeType = "image/jpeg";
+          // Render (or reuse cached) real MP4 video before sharing to WA/IG/FB/YouTube
+          setIsRendering(true);
+          setRenderPercent(2);
+          setRenderLabel(`Menyiapkan video MP4 untuk ${platform}...`);
+          const ac = new AbortController();
+          abortRef.current = ac;
+          try {
+            const video = await getOrRenderVideo(ac.signal);
+            blob = video.blob;
+            fileName = `${folder}.${video.ext}`;
+            mimeType = video.mimeType;
+            setRenderLabel(`Mengirim video ke ${platform}...`);
+          } finally {
+            setIsRendering(false);
+            abortRef.current = null;
+          }
         }
 
         const ok = await nativeShareContent({
@@ -161,34 +223,46 @@ export function ShareAndExportModal({
     setStatusNote("");
     setIsRendering(true);
     setRenderPercent(2);
-    setRenderLabel("Memulai proses render video...");
+    setRenderLabel("Memulai proses render video MP4...");
     const ac = new AbortController();
     abortRef.current = ac;
 
     try {
-      const video = await renderStoryVideoBlob({
-        story,
-        quality,
-        aspect,
-        signal: ac.signal,
-        onProgress: (pct, lbl) => {
-          setRenderPercent(pct);
-          setRenderLabel(lbl);
-        },
-      });
+      const video = await getOrRenderVideo(ac.signal);
+      const folder = story.folderName || sanitizeFolderName(story.title);
+      const baseName = `${folder}_${aspect.replace(":", "x")}_${quality}`;
 
-      const baseName = `${story.folderName || sanitizeFolderName(story.title)}_${aspect.replace(":", "x")}_${quality}`;
       if (saveFullFolderZip) {
         const resultMsg = await exportStoryFolderZip({
           story,
           videoBlob: video.blob,
           videoExt: video.ext,
+          sceneDurs: video.sceneDurs,
           onProgress: (lbl) => setRenderLabel(lbl),
         });
         setStatusNote(resultMsg);
+      } else if (isNativeAndroid()) {
+        setRenderLabel(`Menyimpan ${baseName}.${video.ext} ke folder HP...`);
+        const saved = await nativeSaveFile(
+          folder,
+          `video_${aspect.replace(":", "x")}_${quality}.${video.ext}`,
+          video.blob,
+          video.mimeType
+        );
+        if (saved) {
+          setStatusNote(
+            `Video ${folder}_video_${aspect.replace(":", "x")}_${quality}.${video.ext} (${resLabel}, ${video.durationSec} detik) berhasil disimpan ke folder aktif!`
+          );
+        } else {
+          setStatusNote(
+            "Gagal menyimpan video ke folder aktif. Coba pilih ulang folder penyimpanan di Perpustakaan."
+          );
+        }
       } else {
         triggerDownload(video.blob, `${baseName}.${video.ext}`);
-        setStatusNote(`Video ${baseName}.${video.ext} berhasil diunduh!`);
+        setStatusNote(
+          `Video ${baseName}.${video.ext} (${resLabel}, ${video.durationSec} detik) berhasil diunduh!`
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Render dibatalkan.";
@@ -200,16 +274,7 @@ export function ShareAndExportModal({
   };
 
   const handleQuickFolderZip = async () => {
-    setStatusNote("Menyusun PDF, TXT, SRT, sampul, dan gambar adegan...");
-    try {
-      const msg = await exportStoryFolderZip({
-        story,
-        onProgress: (lbl) => setStatusNote(lbl),
-      });
-      setStatusNote(msg);
-    } catch {
-      setStatusNote("Gagal membuat folder ZIP. Coba lagi.");
-    }
+    await handleRenderVideo(true);
   };
 
   return (
@@ -258,6 +323,28 @@ export function ShareAndExportModal({
           <div className="mb-4 flex items-start gap-2 rounded-[14px] bg-[#FFF1B8]/70 p-3.5 text-[14px] text-[#33261A]">
             <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[#6C4CF1]" />
             <span>{statusNote}</span>
+          </div>
+        )}
+
+        {isRendering && (
+          <div className="mb-4 space-y-2 rounded-[14px] bg-[#FFF8EC] p-4 border border-[#33261A]/10">
+            <div className="flex justify-between gap-2 text-[14px] font-bold">
+              <span className="min-w-0 truncate">{renderLabel}</span>
+              <span className="shrink-0 text-[#6C4CF1] tabular-nums">{renderPercent}%</span>
+            </div>
+            <div className="h-3 overflow-hidden rounded-full bg-[#FFF1B8]">
+              <div
+                className="h-full bg-[#6C4CF1] transition-all"
+                style={{ width: `${renderPercent}%` }}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => abortRef.current?.abort()}
+              className="mt-2 flex min-h-[46px] w-full items-center justify-center rounded-[12px] border border-red-200 bg-white text-[14px] font-bold text-red-700"
+            >
+              Batal Render
+            </button>
           </div>
         )}
 
@@ -368,19 +455,23 @@ export function ShareAndExportModal({
             <div className="grid gap-2.5 sm:grid-cols-2">
               <button
                 type="button"
+                disabled={isRendering}
                 onClick={handleDownloadSelected}
-                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-4 text-[15px] font-bold text-white hover:bg-[#EA7121]"
+                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-4 text-[15px] font-bold text-white hover:bg-[#EA7121] disabled:opacity-60"
               >
                 <Download className="h-5 w-5" />
-                <span>Unduh File Terpilih</span>
+                <span>
+                  {shareItemType === "video" ? "Simpan Video MP4" : "Simpan File Terpilih"}
+                </span>
               </button>
               <button
                 type="button"
+                disabled={isRendering}
                 onClick={handleQuickFolderZip}
-                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] border border-[#6C4CF1]/25 bg-white px-4 text-[15px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
+                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] border border-[#6C4CF1]/25 bg-white px-4 text-[15px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5 disabled:opacity-60"
               >
                 <FolderDown className="h-5 w-5" />
-                <span>Unduh Paket Folder</span>
+                <span>Simpan Video MP4 + Folder</span>
               </button>
             </div>
           </div>
@@ -416,42 +507,39 @@ export function ShareAndExportModal({
                     key={a.id}
                     type="button"
                     onClick={() => setAspect(a.id)}
-                    className={`flex min-h-[60px] flex-col items-center justify-center rounded-[14px] px-2 text-center ${
+                    className={`flex min-h-[70px] flex-col items-center justify-center rounded-[14px] px-2 text-center ${
                       aspect === a.id ? "bg-[#2FA8FF] text-white" : "bg-[#FFF8EC] text-[#33261A]"
                     }`}
                   >
                     <span className="text-[15px] font-bold tabular-nums">{a.id}</span>
-                    <span className="text-[12px] opacity-90">{a.sub}</span>
+                    <span className="text-[11px] font-semibold opacity-90">{a.sub}</span>
+                    <span className="text-[11px] opacity-80 tabular-nums">
+                      {getResolutionLabel(quality, a.id)}
+                    </span>
                   </button>
                 ))}
               </div>
             </div>
 
-            <div className="rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
-              Perkiraan ukuran video: sekitar {estimatedMb} MB ({quality}, {aspect})
-            </div>
-
-            {isRendering && (
-              <div className="space-y-2 rounded-[14px] bg-[#FFF8EC] p-4 border border-[#33261A]/10">
-                <div className="flex justify-between text-[14px] font-bold">
-                  <span>{renderLabel}</span>
-                  <span className="text-[#6C4CF1] tabular-nums">{renderPercent}%</span>
-                </div>
-                <div className="h-3 overflow-hidden rounded-full bg-[#FFF1B8]">
-                  <div
-                    className="h-full bg-[#6C4CF1] transition-all"
-                    style={{ width: `${renderPercent}%` }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => abortRef.current?.abort()}
-                  className="mt-2 flex min-h-[46px] w-full items-center justify-center rounded-[12px] border border-red-200 bg-white text-[14px] font-bold text-red-700"
-                >
-                  Batal Render
-                </button>
-              </div>
+            {aspect === "9:16" && story.durationSec > 30 && (
+              <label className="flex cursor-pointer items-start gap-3 rounded-[14px] bg-[#FFF8EC] p-3.5 border border-[#6C4CF1]/20">
+                <input
+                  type="checkbox"
+                  checked={fitTo30Sec}
+                  onChange={(e) => setFitTo30Sec(e.target.checked)}
+                  className="mt-1 h-5 w-5 accent-[#6C4CF1]"
+                />
+                <span className="text-[13px] text-[#33261A]">
+                  <strong className="block">Paskan ke 30 detik (Status WA)</strong>
+                  Otomatis menyesuaikan durasi slide, narasi, dan subtitle agar pas satu Status WhatsApp tanpa terpotong.
+                </span>
+              </label>
             )}
+
+            <div className="rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
+              Resolusi {resLabel} ({aspect}) · Durasi {formatDurationLabel(effectiveDurationSec)} · sekitar{" "}
+              {estimatedMb} MB
+            </div>
 
             {!isRendering && (
               <div className="grid gap-2.5 sm:grid-cols-2">

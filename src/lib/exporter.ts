@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { jsPDF } from "jspdf";
+import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { ExportAspect, ExportQuality, SceneItem, StoryItem } from "../types";
 import { getDirectoryHandle } from "./storage";
 import { isNativeAndroid, nativeSaveFile } from "./nativeBridge";
@@ -23,12 +24,66 @@ function formatSrtTime(totalSeconds: number): string {
   return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
 }
 
-export function generateSrtContent(story: StoryItem): string {
+export function computeSynchronizedSceneDurations(
+  story: StoryItem,
+  audioDurations?: Array<number | null>,
+  maxTotalDurationSec?: number
+): number[] {
+  const count = story.scenes.length;
+  if (count === 0) return [];
+
+  // 1. Start from each scene's real duration (never arbitrarily clamp to 5s!)
+  const fallbackDur = story.sceneDurationSec || (story.durationSec ? story.durationSec / count : 5);
+  let durs = story.scenes.map((sc) => {
+    const raw = Number(sc.durationSec) || fallbackDur;
+    return Math.max(2, raw);
+  });
+
+  // 2. If sum differs significantly from story.durationSec and no custom audio forced it, normalize
+  const sumBase = durs.reduce((a, b) => a + b, 0);
+  if (story.durationSec > 0 && Math.abs(sumBase - story.durationSec) > 0.5) {
+    const scale = story.durationSec / sumBase;
+    durs = durs.map((d) => Math.max(2, Number((d * scale).toFixed(2))));
+  }
+
+  // 3. Never cut off recorded narration audio mid-sentence
+  if (audioDurations) {
+    durs = durs.map((d, i) => {
+      const aDur = audioDurations[i];
+      if (aDur && aDur > 0) {
+        return Math.max(d, Number((aDur + 0.3).toFixed(2)));
+      }
+      return d;
+    });
+  }
+
+  // 4. Optional target cap (e.g., exact 30s for WhatsApp Status)
+  if (maxTotalDurationSec && maxTotalDurationSec > 0) {
+    const currentSum = durs.reduce((a, b) => a + b, 0);
+    if (currentSum > maxTotalDurationSec + 0.05) {
+      const scale = maxTotalDurationSec / currentSum;
+      durs = durs.map((d) => Math.max(1.8, Number((d * scale).toFixed(2))));
+      // Adjust final scene to hit exact total without rounding drift
+      const sumSoFar = durs.slice(0, -1).reduce((a, b) => a + b, 0);
+      if (durs.length > 0 && maxTotalDurationSec - sumSoFar >= 1.5) {
+        durs[durs.length - 1] = Number((maxTotalDurationSec - sumSoFar).toFixed(2));
+      }
+    }
+  }
+
+  return durs;
+}
+
+export function generateSrtContent(story: StoryItem, customSceneDurs?: number[]): string {
+  const durs =
+    customSceneDurs && customSceneDurs.length === story.scenes.length
+      ? customSceneDurs
+      : computeSynchronizedSceneDurations(story);
   let cursor = 0;
   return story.scenes
     .map((sc, i) => {
       const start = cursor;
-      const dur = Math.max(3, sc.durationSec || story.sceneDurationSec || 5);
+      const dur = durs[i] || sc.durationSec || story.sceneDurationSec || 5;
       const end = start + dur;
       cursor = end;
       return `${i + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${sc.narration}\n`;
@@ -207,15 +262,19 @@ export async function generatePdfBlob(story: StoryItem): Promise<Blob> {
   return doc.output("blob");
 }
 
+function toEven(n: number): number {
+  return Math.max(2, Math.floor(n / 2) * 2);
+}
+
 function getVideoDimensions(quality: ExportQuality, aspect: ExportAspect): { width: number; height: number } {
   const base = quality === "1080p" ? 1080 : 720;
   if (aspect === "9:16") {
-    return { width: base, height: Math.round((base * 16) / 9) };
+    return { width: toEven(base), height: toEven(Math.round((base * 16) / 9)) };
   }
   if (aspect === "1:1") {
-    return { width: base, height: base };
+    return { width: toEven(base), height: toEven(base) };
   }
-  return { width: Math.round((base * 16) / 9), height: base };
+  return { width: toEven(Math.round((base * 16) / 9)), height: toEven(base) };
 }
 
 export function estimateVideoSizeMb(
@@ -249,27 +308,46 @@ function wrapCanvasText(
   return lines;
 }
 
+function parseObjectPosition(pos?: string): { ax: number; ay: number } {
+  if (!pos) return { ax: 0.5, ay: 0.5 };
+  const parts = pos.trim().split(/\s+/);
+  const parsePart = (p?: string): number => {
+    if (!p) return 0.5;
+    if (p === "left" || p === "top") return 0;
+    if (p === "right" || p === "bottom") return 1;
+    if (p === "center") return 0.5;
+    const m = p.match(/^([0-9.]+)%$/);
+    if (m) return Math.max(0, Math.min(1, Number(m[1]) / 100));
+    return 0.5;
+  };
+  return { ax: parsePart(parts[0]), ay: parsePart(parts[1] ?? "50%") };
+}
+
 function drawCoverImage(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
   w: number,
   h: number,
   zoom: number,
-  panX: number
+  panX: number,
+  objectPosition?: string,
+  extraScale?: number
 ) {
   const imgRatio = (img.naturalWidth || 16) / (img.naturalHeight || 9);
   const canvasRatio = w / h;
+  const totalZoom = zoom * Math.max(1, extraScale || 1);
   let drawW = w;
   let drawH = h;
   if (imgRatio > canvasRatio) {
-    drawH = h * zoom;
+    drawH = h * totalZoom;
     drawW = drawH * imgRatio;
   } else {
-    drawW = w * zoom;
+    drawW = w * totalZoom;
     drawH = drawW / imgRatio;
   }
-  const x = (w - drawW) / 2 + panX;
-  const y = (h - drawH) / 2;
+  const { ax, ay } = parseObjectPosition(objectPosition);
+  const x = (w - drawW) * ax + panX;
+  const y = (h - drawH) * ay;
   ctx.drawImage(img, x, y, drawW, drawH);
 }
 
@@ -283,14 +361,549 @@ function loadImageElement(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
+function renderStoryFrame(options: {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  story: StoryItem;
+  sc: SceneItem;
+  sIdx: number;
+  img: HTMLImageElement | null;
+  prevImg: HTMLImageElement | null;
+  prevSc: SceneItem | null;
+  words: string[];
+  t: number;
+  f: number;
+  sceneDurSec: number;
+  aspect: ExportAspect;
+}) {
+  const {
+    ctx,
+    width,
+    height,
+    story,
+    sc,
+    sIdx,
+    img,
+    prevImg,
+    prevSc,
+    words,
+    t,
+    f,
+    sceneDurSec,
+    aspect,
+  } = options;
+  const isVertical = aspect === "9:16";
+  const isSquare = aspect === "1:1";
+  const sidePad = Math.round(width * (isVertical ? 0.06 : 0.04));
+
+  ctx.fillStyle = "#1E1638";
+  ctx.fillRect(0, 0, width, height);
+
+  // Smooth cross-fade transition (0.35s) from previous scene image so slide shifts never jar or cut abruptly
+  const fadeWindowSec = Math.min(0.4, sceneDurSec * 0.14);
+  const elapsedSec = t * sceneDurSec;
+  const fadeAlpha =
+    sIdx > 0 && prevImg && elapsedSec < fadeWindowSec
+      ? Math.max(0, Math.min(1, elapsedSec / Math.max(0.05, fadeWindowSec)))
+      : 1;
+
+  if (fadeAlpha < 1 && prevImg && prevSc) {
+    ctx.save();
+    ctx.globalAlpha = 1;
+    drawCoverImage(
+      ctx,
+      prevImg,
+      width,
+      height,
+      1.08,
+      (sIdx - 1) % 2 === 0 ? -width * 0.012 : width * 0.012,
+      prevSc.imageObjectPosition,
+      prevSc.imageScale
+    );
+    ctx.restore();
+  }
+
+  if (img) {
+    ctx.save();
+    ctx.globalAlpha = fadeAlpha;
+    const zoom = 1.0 + t * 0.07;
+    const pan = (sIdx % 2 === 0 ? -1 : 1) * (t - 0.5) * width * 0.022;
+    drawCoverImage(ctx, img, width, height, zoom, pan, sc.imageObjectPosition, sc.imageScale);
+    ctx.restore();
+  }
+
+  // Subtle atmospheric stars for moral/bintang scenes
+  if (sc.effectType === "bintang" || sc.role === "Pesan Moral") {
+    for (let st = 0; st < 12; st++) {
+      const sx = (st * 173 + f * 0.4) % width;
+      const sy = (st * 97) % (height * 0.52);
+      const alpha = 0.4 + 0.5 * Math.sin(t * Math.PI * 4 + st);
+      ctx.fillStyle = `rgba(255, 201, 61, ${alpha.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, Math.max(3, width * 0.004), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Bottom dark gradient scrim scaled safely to aspect ratio
+  const scrimTop = height * (isVertical ? 0.56 : 0.6);
+  const scrim = ctx.createLinearGradient(0, scrimTop, 0, height);
+  scrim.addColorStop(0, "rgba(20, 14, 34, 0)");
+  scrim.addColorStop(1, "rgba(20, 14, 34, 0.88)");
+  ctx.fillStyle = scrim;
+  ctx.fillRect(0, scrimTop, width, height - scrimTop);
+
+  // Top safe area (clears WhatsApp Status bar & Reels/Shorts top header)
+  const topY = Math.round(height * (isVertical ? 0.075 : 0.035));
+  const tagFont = Math.max(18, Math.round(height * (isVertical ? 0.022 : 0.032)));
+  ctx.font = `700 ${tagFont}px Nunito, sans-serif`;
+  const tag = `Adegan ${sc.sceneNumber} dari ${story.scenes.length}`;
+  const tagPadX = Math.round(tagFont * 0.85);
+  const tagH = Math.round(tagFont * 1.9);
+  const tagW = Math.min(width - sidePad * 2, ctx.measureText(tag).width + tagPadX * 2);
+  ctx.fillStyle = "rgba(35, 22, 60, 0.78)";
+  ctx.beginPath();
+  ctx.roundRect(sidePad, topY, tagW, tagH, Math.round(tagH / 2));
+  ctx.fill();
+  ctx.fillStyle = "#FFC93D";
+  ctx.fillText(tag, sidePad + tagPadX, topY + tagH * 0.68);
+
+  // Speech bubble dialogue pop (never overlaps scene tag or clips edges)
+  if (sc.dialogue && t > 0.1 && t < 0.92) {
+    const bFont = Math.max(18, Math.round(height * (isVertical ? 0.022 : 0.03)));
+    ctx.font = `700 ${bFont}px Nunito, sans-serif`;
+    const isStacked = isVertical || isSquare;
+    const maxBW = isStacked ? width - sidePad * 2 : Math.min(width * 0.54, width - sidePad * 3 - tagW);
+    if (maxBW > 160) {
+      const bPadX = Math.round(bFont * 0.85);
+      const bPadY = Math.round(bFont * 0.55);
+      const bLines = wrapCanvasText(
+        ctx,
+        `${sc.speaker}: "${sc.dialogue}"`,
+        maxBW - bPadX * 2
+      ).slice(0, 3);
+      const maxLineW = Math.max(...bLines.map((l) => ctx.measureText(l).width), 80);
+      const bW = Math.min(maxBW, Math.ceil(maxLineW + bPadX * 2));
+      const bLineH = bFont * 1.28;
+      const bH = Math.ceil(bLines.length * bLineH + bPadY * 2);
+      const bx = isStacked ? sidePad : width - sidePad - bW;
+      const by = isStacked ? topY + tagH + Math.round(height * 0.014) : topY;
+
+      ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bW, bH, Math.round(bFont * 0.9));
+      ctx.fill();
+      ctx.fillStyle = "#33261A";
+      bLines.forEach((ln, idx) => {
+        ctx.fillText(ln, bx + bPadX, by + bPadY + (idx + 0.82) * bLineH);
+      });
+    }
+  }
+
+  // Karaoke word-by-word subtitle inside safe bottom zone with auto-fit font scaling (never cut off!)
+  const safeBottom = Math.round(height * (isVertical ? 0.14 : 0.055));
+  const subMaxW = Math.round(width - sidePad * 2);
+  const subPadX = Math.round(width * 0.032);
+  const subPadY = Math.round(height * 0.016);
+  const maxLines = isVertical ? 5 : 3;
+
+  let subFont = Math.max(20, Math.round(height * (isVertical ? 0.027 : 0.04)));
+  let subLines: string[] = [];
+  for (let attempt = 0; attempt < 4; attempt++) {
+    ctx.font = `800 ${subFont}px Nunito, sans-serif`;
+    subLines = wrapCanvasText(ctx, sc.narration, subMaxW - subPadX * 2);
+    if (subLines.length <= maxLines || subFont <= 18) break;
+    subFont = Math.max(18, Math.round(subFont * 0.86));
+  }
+
+  const lineH = Math.round(subFont * 1.32);
+  const boxH = subLines.length * lineH + subPadY * 2;
+  const maxSubLineW = Math.max(...subLines.map((l) => ctx.measureText(l).width), 120);
+  const boxW = Math.min(subMaxW, Math.ceil(maxSubLineW + subPadX * 2));
+  const boxX = Math.round((width - boxW) / 2);
+  const boxY = Math.max(Math.round(height * 0.5), height - safeBottom - boxH);
+
+  ctx.fillStyle = "rgba(18, 12, 32, 0.72)";
+  ctx.beginPath();
+  ctx.roundRect(boxX, boxY, boxW, boxH, Math.round(subFont * 0.7));
+  ctx.fill();
+
+  // Slightly lead/pace highlight across 92% of slide duration so last word lights cleanly before slide cut
+  const speechProgress = Math.min(1, t / 0.92);
+  const activeWordIdx = Math.min(Math.max(0, words.length - 1), Math.floor(speechProgress * words.length));
+  let wordCursor = 0;
+
+  subLines.forEach((line, lIdx) => {
+    const lWords = line.split(/\s+/).filter(Boolean);
+    const fullW = ctx.measureText(line).width;
+    let drawX = (width - fullW) / 2;
+    const drawY = boxY + subPadY + (lIdx + 0.82) * lineH;
+    lWords.forEach((wd) => {
+      ctx.fillStyle = wordCursor === activeWordIdx ? "#FFC93D" : "#FFFFFF";
+      ctx.fillText(wd, drawX, drawY);
+      drawX += ctx.measureText(`${wd} `).width;
+      wordCursor++;
+    });
+  });
+}
+
+async function decodeSceneAudioBuffers(
+  story: StoryItem,
+  sampleRate = 48000
+): Promise<Array<AudioBuffer | null>> {
+  const results: Array<AudioBuffer | null> = story.scenes.map(() => null);
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return results;
+
+  let tempCtx: AudioContext | null = null;
+  try {
+    tempCtx = new AudioCtx({ sampleRate });
+    for (let i = 0; i < story.scenes.length; i++) {
+      const audioUrl = story.scenes[i].audioUrl;
+      if (!audioUrl) continue;
+      try {
+        const resp = await fetch(audioUrl);
+        const arr = await resp.arrayBuffer();
+        results[i] = await tempCtx.decodeAudioData(arr);
+      } catch {
+        results[i] = null;
+      }
+    }
+  } catch {
+    // ignore decode failures
+  } finally {
+    tempCtx?.close().catch(() => undefined);
+  }
+  return results;
+}
+
+async function renderLullabyAudioBuffer(
+  decodedScenes: Array<AudioBuffer | null>,
+  sceneDurs: number[],
+  sampleRate = 48000
+): Promise<AudioBuffer | null> {
+  try {
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+    if (!OfflineCtx) return null;
+    const totalSec = Math.max(2, sceneDurs.reduce((a, b) => a + b, 0));
+    const offline = new OfflineCtx(1, Math.ceil(totalSec * sampleRate), sampleRate);
+
+    // Gentle background lullaby melody
+    const masterGain = offline.createGain();
+    masterGain.gain.value = 0.08;
+    masterGain.connect(offline.destination);
+    const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
+    let t = 0;
+    let ni = 0;
+    while (t < totalSec) {
+      const osc = offline.createOscillator();
+      const g = offline.createGain();
+      osc.type = "triangle";
+      osc.frequency.value = notes[ni % notes.length];
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.45, t + 0.12);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.15);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(Math.min(totalSec, t + 1.2));
+      t += 1.25;
+      ni++;
+    }
+
+    // Mix recorded scene narration audio synchronized cleanly inside each slide
+    let cursor = 0;
+    for (let i = 0; i < decodedScenes.length; i++) {
+      const decoded = decodedScenes[i];
+      const slotDur = sceneDurs[i] || 5;
+      if (decoded) {
+        try {
+          const src = offline.createBufferSource();
+          src.buffer = decoded;
+          // Gently speed up only if slide was capped (e.g. fit to 30s WA Status) so speech is never clipped
+          if (decoded.duration > slotDur - 0.15) {
+            const neededRate = decoded.duration / Math.max(0.5, slotDur - 0.15);
+            src.playbackRate.value = Math.min(1.3, neededRate);
+          }
+          const ng = offline.createGain();
+          ng.gain.value = 0.95;
+          src.connect(ng);
+          ng.connect(offline.destination);
+          src.start(cursor);
+        } catch {
+          // Skip invalid audio chunk cleanly
+        }
+      }
+      cursor += slotDur;
+    }
+
+    return await offline.startRendering();
+  } catch {
+    return null;
+  }
+}
+
+async function renderStoryVideoMp4WebCodecs(options: {
+  story: StoryItem;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+  aspect: ExportAspect;
+  loadedImages: Array<HTMLImageElement | null>;
+  decodedScenes: Array<AudioBuffer | null>;
+  sceneDurs: number[];
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
+}): Promise<{ blob: Blob; ext: "mp4"; mimeType: "video/mp4" } | null> {
+  if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
+    return null;
+  }
+
+  const {
+    story,
+    canvas,
+    ctx,
+    width,
+    height,
+    fps,
+    bitrate,
+    aspect,
+    loadedImages,
+    decodedScenes,
+    sceneDurs,
+    signal,
+    onProgress,
+  } = options;
+
+  // Pick a widely compatible H.264 Baseline/Main AVC codec string
+  const codecCandidates =
+    Math.max(width, height) > 1280
+      ? ["avc1.420028", "avc1.4d0028", "avc1.640028", "avc1.42E01F"]
+      : ["avc1.42001f", "avc1.42E01F", "avc1.4d001f", "avc1.64001f"];
+
+  let supportedVideoConfig: VideoEncoderConfig | null = null;
+  for (const codec of codecCandidates) {
+    try {
+      const cfg: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+      };
+      const support = await VideoEncoder.isConfigSupported(cfg);
+      if (support.supported) {
+        supportedVideoConfig = support.config || cfg;
+        break;
+      }
+    } catch {
+      // try next codec
+    }
+  }
+
+  if (!supportedVideoConfig) {
+    return null;
+  }
+
+  // Check optional AAC audio encoding support
+  const sampleRate = 48000;
+  let audioBuffer: AudioBuffer | null = null;
+  let useAudio = false;
+  if (typeof AudioEncoder !== "undefined" && typeof AudioData !== "undefined") {
+    try {
+      const aSupport = await AudioEncoder.isConfigSupported({
+        codec: "mp4a.40.2",
+        numberOfChannels: 1,
+        sampleRate,
+        bitrate: 96_000,
+      });
+      if (aSupport.supported) {
+        onProgress?.(8, "Menyiapkan musik latar & narasi MP4...");
+        audioBuffer = await renderLullabyAudioBuffer(decodedScenes, sceneDurs, sampleRate);
+        useAudio = Boolean(audioBuffer);
+      }
+    } catch {
+      useAudio = false;
+    }
+  }
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: {
+      codec: "avc",
+      width,
+      height,
+      frameRate: fps,
+    },
+    ...(useAudio
+      ? {
+          audio: {
+            codec: "aac",
+            numberOfChannels: 1,
+            sampleRate,
+          },
+        }
+      : {}),
+    fastStart: "in-memory",
+  });
+
+  let encodeError: Error | null = null;
+  const videoEncoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: (e) => {
+      encodeError = e instanceof Error ? e : new Error(String(e));
+    },
+  });
+  videoEncoder.configure(supportedVideoConfig);
+
+  let audioEncoder: AudioEncoder | null = null;
+  if (useAudio && audioBuffer) {
+    audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      error: (e) => {
+        // Non-fatal: keep going if audio encoder hits a snag
+        console.warn("AudioEncoder error:", e);
+      },
+    });
+    audioEncoder.configure({
+      codec: "mp4a.40.2",
+      numberOfChannels: 1,
+      sampleRate,
+      bitrate: 96_000,
+    });
+  }
+
+  const totalFrames = Math.round(sceneDurs.reduce((a, b) => a + b, 0) * fps);
+  let frameIndex = 0;
+
+  try {
+    for (let sIdx = 0; sIdx < story.scenes.length; sIdx++) {
+      if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
+      if (encodeError) throw encodeError;
+
+      const sc = story.scenes[sIdx];
+      const img = loadedImages[sIdx];
+      const frames = Math.round(sceneDurs[sIdx] * fps);
+      const words = sc.narration.split(/\s+/).filter(Boolean);
+
+      for (let f = 0; f < frames; f++) {
+        if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
+        if (encodeError) throw encodeError;
+
+        renderStoryFrame({
+          ctx,
+          width,
+          height,
+          story,
+          sc,
+          sIdx,
+          img,
+          prevImg: sIdx > 0 ? loadedImages[sIdx - 1] : null,
+          prevSc: sIdx > 0 ? story.scenes[sIdx - 1] : null,
+          words,
+          t: f / Math.max(1, frames),
+          f,
+          sceneDurSec: sceneDurs[sIdx],
+          aspect,
+        });
+
+        const timestampUs = Math.round((frameIndex * 1_000_000) / fps);
+        const durationUs = Math.round(1_000_000 / fps);
+        const videoFrame = new VideoFrame(canvas, { timestamp: timestampUs, duration: durationUs });
+        videoEncoder.encode(videoFrame, { keyFrame: frameIndex % (fps * 2) === 0 });
+        videoFrame.close();
+
+        // Keep encoder queue bounded so mobile RAM stays low
+        while (videoEncoder.encodeQueueSize > 8) {
+          await new Promise((r) => setTimeout(r, 4));
+        }
+
+        frameIndex++;
+        if (f % 4 === 0) {
+          const pct = Math.min(92, 10 + Math.round((frameIndex / totalFrames) * 82));
+          onProgress?.(pct, `Merender video MP4 adegan ${sIdx + 1} dari ${story.scenes.length}...`);
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+    }
+
+    onProgress?.(94, "Menyelesaikan trek video & audio MP4...");
+    await videoEncoder.flush();
+
+    if (audioEncoder && audioBuffer) {
+      const channelData = audioBuffer.getChannelData(0);
+      const chunkFrames = 1024;
+      for (let offset = 0; offset < channelData.length; offset += chunkFrames) {
+        if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
+        const len = Math.min(chunkFrames, channelData.length - offset);
+        const slice = new Float32Array(len);
+        slice.set(channelData.subarray(offset, offset + len));
+        const audioData = new AudioData({
+          format: "f32-planar",
+          sampleRate,
+          numberOfFrames: len,
+          numberOfChannels: 1,
+          timestamp: Math.round((offset * 1_000_000) / sampleRate),
+          data: slice,
+        });
+        audioEncoder.encode(audioData);
+        audioData.close();
+        while (audioEncoder.encodeQueueSize > 16) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+      }
+      await audioEncoder.flush();
+    }
+
+    muxer.finalize();
+    const mp4Blob = new Blob([target.buffer], { type: "video/mp4" });
+    if (mp4Blob.size < 1024) {
+      throw new Error("Hasil MP4 kosong.");
+    }
+    onProgress?.(100, "Video MP4 selesai dirender!");
+    return { blob: mp4Blob, ext: "mp4", mimeType: "video/mp4" };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn("WebCodecs MP4 gagal, beralih ke MediaRecorder:", err);
+    return null;
+  } finally {
+    try {
+      if (videoEncoder.state !== "closed") videoEncoder.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (audioEncoder && audioEncoder.state !== "closed") audioEncoder.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function renderStoryVideoBlob(options: {
   story: StoryItem;
   quality: ExportQuality;
   aspect: ExportAspect;
+  maxTotalDurationSec?: number;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
-}): Promise<{ blob: Blob; ext: "mp4" | "webm"; mimeType: string }> {
-  const { story, quality, aspect, signal, onProgress } = options;
+}): Promise<{
+  blob: Blob;
+  ext: "mp4" | "webm";
+  mimeType: string;
+  durationSec: number;
+  sceneDurs: number[];
+}> {
+  const { story, quality, aspect, maxTotalDurationSec, signal, onProgress } = options;
   const { width, height } = getVideoDimensions(quality, aspect);
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -299,9 +912,49 @@ export async function renderStoryVideoBlob(options: {
   if (!ctx) throw new Error("Canvas video tidak tersedia di peramban ini.");
 
   const fps = 24;
-  const stream = canvas.captureStream(fps);
+  const bitrate = quality === "1080p" ? 3_800_000 : 2_000_000;
 
-  // Add soft synthesized lullaby music track via Web Audio into MediaStreamDestination
+  // Decode recorded narration audio first so slide timings never cut off speech
+  onProgress?.(3, "Menyelaraskan durasi slide & narasi...");
+  const decodedScenes = await decodeSceneAudioBuffers(story, 48000);
+  const sceneDurs = computeSynchronizedSceneDurations(
+    story,
+    decodedScenes.map((b) => (b ? b.duration : null)),
+    maxTotalDurationSec
+  );
+  const totalDurationSec = Number(sceneDurs.reduce((a, b) => a + b, 0).toFixed(1));
+
+  const loadedImages: Array<HTMLImageElement | null> = [];
+  for (let i = 0; i < story.scenes.length; i++) {
+    onProgress?.(5, `Menyiapkan gambar adegan ${i + 1} dari ${story.scenes.length}...`);
+    const img = await loadImageElement(story.scenes[i].imageUrl || story.coverUrl);
+    loadedImages.push(img);
+  }
+
+  // 1. Prefer real H.264 MP4 via WebCodecs + mp4-muxer (playable on Gallery, WA, IG, FB, YT)
+  const mp4Result = await renderStoryVideoMp4WebCodecs({
+    story,
+    canvas,
+    ctx,
+    width,
+    height,
+    fps,
+    bitrate,
+    aspect,
+    loadedImages,
+    decodedScenes,
+    sceneDurs,
+    signal,
+    onProgress,
+  });
+  if (mp4Result) {
+    return { ...mp4Result, durationSec: totalDurationSec, sceneDurs };
+  }
+
+  if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
+
+  // 2. Fallback: MediaRecorder (prefers video/mp4 when browser supports it, else webm)
+  const stream = canvas.captureStream(fps);
   let audioCtx: AudioContext | null = null;
   try {
     audioCtx = new AudioContext();
@@ -311,7 +964,7 @@ export async function renderStoryVideoBlob(options: {
     masterGain.connect(dest);
 
     const notes = [261.63, 329.63, 392.0, 329.63, 293.66, 349.23, 392.0, 523.25];
-    const totalSec = story.scenes.reduce((s, sc) => s + Math.min(sc.durationSec || 5, 6), 0) + 3;
+    const totalSec = sceneDurs.reduce((a, b) => a + b, 0) + 2;
     const now = audioCtx.currentTime;
     let t = now;
     let ni = 0;
@@ -343,12 +996,17 @@ export async function renderStoryVideoBlob(options: {
     { mime: "video/webm", ext: "webm" as const },
   ];
 
-  const chosen = preferredTypes.find((c) => MediaRecorder.isTypeSupported(c.mime)) || {
+  const chosen = preferredTypes.find((c) => {
+    try {
+      return typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(c.mime);
+    } catch {
+      return false;
+    }
+  }) || {
     mime: "video/webm",
     ext: "webm" as const,
   };
 
-  const bitrate = quality === "1080p" ? 4_200_000 : 2_200_000;
   const recorder = new MediaRecorder(stream, {
     mimeType: chosen.mime,
     videoBitsPerSecond: bitrate,
@@ -359,16 +1017,7 @@ export async function renderStoryVideoBlob(options: {
     if (ev.data.size > 0) chunks.push(ev.data);
   };
 
-  const loadedImages: Array<HTMLImageElement | null> = [];
-  for (let i = 0; i < story.scenes.length; i++) {
-    onProgress?.(5, `Menyiapkan gambar adegan ${i + 1} dari ${story.scenes.length}...`);
-    const img = await loadImageElement(story.scenes[i].imageUrl || story.coverUrl);
-    loadedImages.push(img);
-  }
-
   recorder.start(250);
-
-  const sceneDurs = story.scenes.map((sc) => Math.max(2.5, Math.min(sc.durationSec || 4, 5)));
   const totalFrames = Math.round(sceneDurs.reduce((a, b) => a + b, 0) * fps);
   let renderedFrames = 0;
 
@@ -382,84 +1031,21 @@ export async function renderStoryVideoBlob(options: {
 
       for (let f = 0; f < frames; f++) {
         if (signal?.aborted) throw new Error("Render dibatalkan oleh pengguna.");
-        const t = f / frames;
-        ctx.fillStyle = "#1E1638";
-        ctx.fillRect(0, 0, width, height);
-
-        if (img) {
-          const zoom = 1.0 + t * 0.08;
-          const pan = (sIdx % 2 === 0 ? -1 : 1) * (t - 0.5) * width * 0.03;
-          drawCoverImage(ctx, img, width, height, zoom, pan);
-        }
-
-        // Subtle atmospheric stars for moral/bintang scenes
-        if (sc.effectType === "bintang" || sc.role === "Pesan Moral") {
-          for (let st = 0; st < 12; st++) {
-            const sx = ((st * 173 + f * 0.4) % width);
-            const sy = ((st * 97) % (height * 0.55));
-            const alpha = 0.4 + 0.5 * Math.sin(t * Math.PI * 4 + st);
-            ctx.fillStyle = `rgba(255, 201, 61, ${alpha.toFixed(2)})`;
-            ctx.beginPath();
-            ctx.arc(sx, sy, Math.max(3, width * 0.004), 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-
-        // Bottom dark scrim for subtitle legibility
-        const scrim = ctx.createLinearGradient(0, height * 0.62, 0, height);
-        scrim.addColorStop(0, "rgba(25, 16, 40, 0)");
-        scrim.addColorStop(1, "rgba(25, 16, 40, 0.86)");
-        ctx.fillStyle = scrim;
-        ctx.fillRect(0, height * 0.62, width, height * 0.38);
-
-        // Top scene indicator
-        ctx.fillStyle = "rgba(35, 22, 60, 0.72)";
-        ctx.font = `700 ${Math.round(height * 0.032)}px Nunito, sans-serif`;
-        const tag = `Adegan ${sc.sceneNumber} dari ${story.scenes.length}`;
-        const tw = ctx.measureText(tag).width + 32;
-        ctx.fillRect(24, 24, tw, Math.round(height * 0.06));
-        ctx.fillStyle = "#FFC93D";
-        ctx.fillText(tag, 40, 24 + Math.round(height * 0.042));
-
-        // Speech bubble dialogue pop
-        if (sc.dialogue && t > 0.12 && t < 0.92) {
-          const bFont = Math.round(height * 0.032);
-          ctx.font = `700 ${bFont}px Nunito, sans-serif`;
-          const maxBW = width * 0.52;
-          const bLines = wrapCanvasText(ctx, `${sc.speaker}: "${sc.dialogue}"`, maxBW - 36);
-          const bH = bLines.length * (bFont * 1.35) + 28;
-          const bW = Math.min(maxBW, width * 0.72);
-          const bx = width - bW - 28;
-          const by = 28;
-          ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-          ctx.beginPath();
-          ctx.roundRect(bx, by, bW, bH, 20);
-          ctx.fill();
-          ctx.fillStyle = "#33261A";
-          bLines.forEach((ln, idx) => {
-            ctx.fillText(ln, bx + 18, by + 20 + (idx + 0.75) * bFont * 1.25);
-          });
-        }
-
-        // Karaoke word-by-word yellow subtitle
-        const subFont = Math.round(height * (aspect === "9:16" ? 0.034 : 0.042));
-        ctx.font = `800 ${subFont}px Nunito, sans-serif`;
-        const activeWordIdx = Math.min(words.length - 1, Math.floor(t * words.length));
-        const subLines = wrapCanvasText(ctx, sc.narration, width * 0.84);
-        let wordCursor = 0;
-        const startY = height - Math.max(46, subLines.length * subFont * 1.32 + 26);
-
-        subLines.forEach((line, lIdx) => {
-          const lWords = line.split(/\s+/);
-          const fullW = ctx.measureText(line).width;
-          let drawX = (width - fullW) / 2;
-          const drawY = startY + (lIdx + 0.8) * subFont * 1.3;
-          lWords.forEach((wd) => {
-            ctx.fillStyle = wordCursor === activeWordIdx ? "#FFC93D" : "#FFFFFF";
-            ctx.fillText(wd, drawX, drawY);
-            drawX += ctx.measureText(`${wd} `).width;
-            wordCursor++;
-          });
+        renderStoryFrame({
+          ctx,
+          width,
+          height,
+          story,
+          sc,
+          sIdx,
+          img,
+          prevImg: sIdx > 0 ? loadedImages[sIdx - 1] : null,
+          prevSc: sIdx > 0 ? story.scenes[sIdx - 1] : null,
+          words,
+          t: f / Math.max(1, frames),
+          f,
+          sceneDurSec: sceneDurs[sIdx],
+          aspect,
         });
 
         renderedFrames++;
@@ -482,7 +1068,13 @@ export async function renderStoryVideoBlob(options: {
     const finalBlob = await done;
     audioCtx?.close().catch(() => undefined);
     onProgress?.(100, "Video selesai dirender!");
-    return { blob: finalBlob, ext: chosen.ext, mimeType: chosen.mime };
+    return {
+      blob: finalBlob,
+      ext: chosen.ext,
+      mimeType: chosen.mime,
+      durationSec: totalDurationSec,
+      sceneDurs,
+    };
   } catch (err) {
     if (recorder.state !== "inactive") recorder.stop();
     audioCtx?.close().catch(() => undefined);
@@ -505,16 +1097,17 @@ export async function exportStoryFolderZip(options: {
   story: StoryItem;
   videoBlob?: Blob;
   videoExt?: "mp4" | "webm";
+  sceneDurs?: number[];
   onProgress?: (label: string) => void;
 }): Promise<string> {
-  const { story, videoBlob, videoExt = "webm", onProgress } = options;
+  const { story, videoBlob, videoExt = "webm", sceneDurs, onProgress } = options;
   const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt);
   const zip = new JSZip();
   const root = zip.folder(folder)!;
 
   onProgress?.("Menulis file cerita TXT dan subtitle SRT...");
   root.file("cerita.txt", generateTxtContent(story));
-  root.file("subtitle.srt", generateSrtContent(story));
+  root.file("subtitle.srt", generateSrtContent(story, sceneDurs));
 
   onProgress?.("Membuat buku cerita PDF...");
   const pdfBlob = await generatePdfBlob(story);
@@ -545,48 +1138,59 @@ export async function exportStoryFolderZip(options: {
   }
 
   if (isNativeAndroid()) {
-    onProgress?.("Menyimpan seluruh file cerita ke penyimpanan HP...");
-    const saved = await Promise.all([
-      nativeSaveFile(folder, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }), "text/plain"),
-      nativeSaveFile(folder, "subtitle.srt", new Blob([generateSrtContent(story)], { type: "text/plain" }), "application/x-subrip"),
-      nativeSaveFile(folder, "cerita.pdf", pdfBlob, "application/pdf"),
-    ]);
+    onProgress?.("Menyimpan video dan file cerita ke folder HP...");
+    let videoSaved = false;
+    let savedCount = 0;
+
+    if (videoBlob) {
+      const vMime = videoExt === "mp4" ? "video/mp4" : "video/webm";
+      onProgress?.(`Menyimpan video_dongeng.${videoExt} ke folder HP...`);
+      videoSaved = await nativeSaveFile(folder, `video_dongeng.${videoExt}`, videoBlob, vMime);
+      if (videoSaved) savedCount++;
+    }
+
+    if (await nativeSaveFile(folder, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }), "text/plain")) savedCount++;
+    if (await nativeSaveFile(folder, "subtitle.srt", new Blob([generateSrtContent(story, sceneDurs)], { type: "text/plain" }), "application/x-subrip")) savedCount++;
+    if (await nativeSaveFile(folder, "cerita.pdf", pdfBlob, "application/pdf")) savedCount++;
 
     if (coverData) {
-      await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg");
+      if (await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg")) savedCount++;
     }
 
     for (const sc of story.scenes) {
       const imgData = await fetchImageAsDataUrl(sc.imageUrl);
       if (imgData) {
-        await nativeSaveFile(
+        const ok = await nativeSaveFile(
           folder,
           `adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
           await dataUrlToJpegBlob(imgData),
           "image/jpeg"
         );
+        if (ok) savedCount++;
       }
       if (sc.audioUrl?.startsWith("data:audio/")) {
         const b64 = sc.audioUrl.split(",")[1];
         if (b64) {
           const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-          await nativeSaveFile(
+          const ok = await nativeSaveFile(
             folder,
             `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
             new Blob([bytes], { type: "audio/wav" }),
             "audio/wav"
           );
+          if (ok) savedCount++;
         }
       }
     }
 
-    if (videoBlob) {
-      const vMime = videoExt === "mp4" ? "video/mp4" : "video/webm";
-      await nativeSaveFile(folder, `video_dongeng.${videoExt}`, videoBlob, vMime);
-    }
-
-    if (saved.some(Boolean)) {
-      return `Semua file tersimpan di folder DongengAnimasiAI/${folder}`;
+    if (savedCount > 0) {
+      if (videoBlob && videoSaved) {
+        return `Video .${videoExt} dan ${savedCount - 1} file lainnya tersimpan di folder aktif (${folder}).`;
+      }
+      if (videoBlob && !videoSaved) {
+        return `${savedCount} file tersimpan, tetapi video .${videoExt} gagal ditulis ke folder. Coba pilih folder lain atau gunakan Render Video Saja.`;
+      }
+      return `${savedCount} file cerita (PDF, TXT, SRT, JPG) tersimpan di folder aktif (${folder}).`;
     }
   }
 

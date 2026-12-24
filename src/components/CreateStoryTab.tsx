@@ -23,9 +23,12 @@ import {
   APP_ICON_URL,
   DURATION_OPTIONS,
   MIKO_IMAGES,
+  PLATFORM_PRESETS,
   RANDOM_STORY_IDEAS,
   calculateStoryPlan,
   formatIndonesianNumber,
+  getPlatformPreset,
+  getResolutionLabel,
 } from "../lib/constants";
 import { sanitizeFolderName } from "../lib/exporter";
 import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
@@ -132,6 +135,8 @@ export function CreateStoryTab({
     durationSec: 30,
     artStyle: "Kartun 2D",
     moralMessage: "",
+    targetPlatform: "wa_status",
+    targetAspect: "9:16",
   });
 
   const [formError, setFormError] = useState("");
@@ -217,6 +222,8 @@ export function CreateStoryTab({
       folderLocation: folderSettings.activeFolderPath,
       estimatedSizeMb: currentPlan.estimatedSizeMb,
       isFavorite: false,
+      targetPlatform: activeForm.targetPlatform || "wa_status",
+      targetAspect: activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect,
     };
 
     await saveStory(newStory);
@@ -520,6 +527,8 @@ export function CreateStoryTab({
         folderLocation: folderSettings.activeFolderPath,
         estimatedSizeMb: currentPlan.estimatedSizeMb,
         isFavorite: false,
+        targetPlatform: activeForm.targetPlatform || "wa_status",
+        targetAspect: activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect,
       };
 
       await saveStory(newStory);
@@ -863,6 +872,55 @@ export function CreateStoryTab({
       )}
 
       <div className="grid gap-5 lg:grid-cols-2">
+        {/* Pilihan Format Platform (Sinkronisasi durasi, narasi & resolusi) */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#6C4CF1]/20 lg:col-span-2">
+          <p className="mb-1 font-display text-[18px] font-bold text-[#33261A]">
+            Tujuan Video (otomatis sesuaikan durasi &amp; resolusi)
+          </p>
+          <p className="mb-3 text-[13px] text-[#6E5D4E]">
+            Pilih tempat tayang agar panjang cerita, narasi, teks subtitle, dan ukuran layar langsung pas.
+          </p>
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            {PLATFORM_PRESETS.map((preset) => {
+              const active = (form.targetPlatform || "wa_status") === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      targetPlatform: preset.id,
+                      targetAspect: preset.aspect,
+                      durationSec: preset.defaultDurationSec,
+                    })
+                  }
+                  className={`flex min-h-[68px] flex-col items-start justify-center rounded-[14px] px-3.5 py-2.5 text-left transition border ${
+                    active
+                      ? "bg-[#6C4CF1] text-white border-[#6C4CF1] shadow-sm"
+                      : "bg-[#FFF8EC] text-[#33261A] border-[#33261A]/10 hover:bg-[#FFF1B8]"
+                  }`}
+                >
+                  <span className="text-[14px] font-bold leading-tight">{preset.label}</span>
+                  <span
+                    className={`mt-0.5 text-[12px] font-semibold tabular-nums ${
+                      active ? "text-[#FFC93D]" : "text-[#6E5D4E]"
+                    }`}
+                  >
+                    {preset.aspect} · {getResolutionLabel("720p", preset.aspect)} ·{" "}
+                    {preset.defaultDurationSec < 60
+                      ? `${preset.defaultDurationSec} dtk`
+                      : `${Math.round(preset.defaultDurationSec / 60)} mnt`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-2.5 text-[12px] font-semibold text-[#6C4CF1]">
+            {getPlatformPreset(form.targetPlatform).note}
+          </p>
+        </div>
+
         {/* Langkah 1 */}
         <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
           <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
@@ -1002,6 +1060,9 @@ export function CreateStoryTab({
           </div>
 
           <div className="mt-4 rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
+            {getPlatformPreset(form.targetPlatform).shortLabel} ·{" "}
+            {form.targetAspect || getPlatformPreset(form.targetPlatform).aspect} (
+            {getResolutionLabel("720p", form.targetAspect || getPlatformPreset(form.targetPlatform).aspect)}) ·{" "}
             {plan.sceneCount} adegan, sekitar {formatIndonesianNumber(plan.wordCount)} kata,{" "}
             {imageSource === "builtin"
               ? "ilustrasi bawaan (gratis)"
