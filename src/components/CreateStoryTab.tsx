@@ -1,0 +1,688 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Film,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Shuffle,
+  Sparkles,
+  WifiOff,
+} from "lucide-react";
+import {
+  AgeGroup,
+  ArtStyle,
+  FolderSettings,
+  GenerationCheckpoint,
+  SceneItem,
+  StoryFormDraft,
+  StoryItem,
+} from "../types";
+import {
+  APP_ICON_URL,
+  DURATION_OPTIONS,
+  RANDOM_STORY_IDEAS,
+  calculateStoryPlan,
+  formatIndonesianNumber,
+} from "../lib/constants";
+import { sanitizeFolderName } from "../lib/exporter";
+import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
+
+interface CreateStoryTabProps {
+  initialDraft: StoryFormDraft | null;
+  folderSettings: FolderSettings;
+  onStoryCreated: (story: StoryItem) => void;
+  onPlayStory: (story: StoryItem) => void;
+}
+
+const AGE_GROUPS: AgeGroup[] = ["3-5 tahun", "6-8 tahun", "9-12 tahun"];
+const ART_STYLES: Array<{ id: ArtStyle; desc: string }> = [
+  { id: "Kartun 2D", desc: "Garis tebal, warna cerah, mudah dilihat anak." },
+  { id: "Buku Cerita", desc: "Ilustrasi cat air hangat seperti dongeng klasik." },
+  { id: "3D Lucu", desc: "Tampilan lembut seperti film animasi modern." },
+];
+
+const PIPELINE_STAGES = [
+  { num: 1, title: "AI menulis cerita anak" },
+  { num: 2, title: "Memecah cerita menjadi adegan" },
+  { num: 3, title: "Membuat 1 gambar acuan karakter utama" },
+  { num: 4, title: "Menggambar semua adegan & sampul" },
+  { num: 5, title: "Membuat suara narator & subtitle" },
+  { num: 6, title: "Menyimpan paket animasi & folder cerita" },
+];
+
+export function CreateStoryTab({
+  initialDraft,
+  folderSettings,
+  onStoryCreated,
+  onPlayStory,
+}: CreateStoryTabProps) {
+  const [form, setForm] = useState<StoryFormDraft>({
+    title: "",
+    mainCharacter: "",
+    ageGroup: "6-8 tahun",
+    durationSec: 30,
+    artStyle: "Kartun 2D",
+    moralMessage: "",
+  });
+
+  const [formError, setFormError] = useState("");
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [checkpoint, setCheckpoint] = useState<GenerationCheckpoint | null>(() => getCheckpoint());
+  const [stage, setStage] = useState(0);
+  const [percent, setPercent] = useState(0);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorBanner, setErrorBanner] = useState("");
+  const [finishedStory, setFinishedStory] = useState<StoryItem | null>(null);
+  const cancelRef = useRef(false);
+
+  useEffect(() => {
+    if (initialDraft) {
+      setForm(initialDraft);
+      setFinishedStory(null);
+      setErrorBanner("");
+    }
+  }, [initialDraft]);
+
+  const plan = calculateStoryPlan(form.durationSec);
+
+  const handleRandomIdea = () => {
+    const others = RANDOM_STORY_IDEAS.filter((r) => r.title !== form.title);
+    const pool = others.length ? others : RANDOM_STORY_IDEAS;
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    setForm(picked);
+    setFormError("");
+  };
+
+  async function fetchImageWithRetry(payload: Record<string, unknown>, maxRetry = 2) {
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt <= maxRetry; attempt++) {
+      try {
+        const res = await fetch("/api/ai/image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.message || "Gagal membuat gambar AI.");
+        }
+        return data as { base64: string; mimeType: string; dataUrl: string };
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (attempt < maxRetry) {
+          await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr || new Error("Gagal membuat gambar setelah 2 kali percobaan.");
+  }
+
+  const runPipeline = async (resumeFrom?: GenerationCheckpoint | null) => {
+    const activeForm = resumeFrom?.form ?? form;
+    if (!activeForm.title.trim() || !activeForm.mainCharacter.trim()) {
+      setFormError("Harap isi nomor 1 (Judul cerita) dan nomor 2 (Karakter utama).");
+      return;
+    }
+
+    if (!navigator.onLine) {
+      setErrorBanner(
+        "Tidak ada koneksi internet. Cerita yang sudah jadi tetap bisa diputar offline. Sambungkan internet untuk membuat cerita AI baru."
+      );
+      return;
+    }
+
+    setFormError("");
+    setErrorBanner("");
+    setFinishedStory(null);
+    setIsGenerating(true);
+    cancelRef.current = false;
+
+    const currentPlan = calculateStoryPlan(activeForm.durationSec);
+    const jobId = resumeFrom?.id || `story-${Date.now()}`;
+
+    let currentMeta = resumeFrom?.storyMeta;
+    let scenes: SceneItem[] = resumeFrom?.scenes ? [...resumeFrom.scenes] : [];
+    let characterSheetUrl = resumeFrom?.characterSheetUrl || "";
+    let characterSheetBase64 = "";
+    let characterSheetMime = "image/png";
+    let coverUrl = resumeFrom?.coverUrl || "";
+
+    const updateProgress = (st: number, pct: number, msg: string, err?: string) => {
+      setStage(st);
+      setPercent(pct);
+      setStatusMessage(msg);
+      const cp: GenerationCheckpoint = {
+        id: jobId,
+        form: activeForm,
+        stage: st,
+        percent: pct,
+        statusMessage: msg,
+        storyMeta: currentMeta,
+        scenes,
+        characterSheetUrl,
+        coverUrl,
+        errorMessage: err,
+        updatedAt: new Date().toISOString(),
+      };
+      setCheckpoint(cp);
+      saveCheckpoint(cp);
+    };
+
+    try {
+      // STAGE 1 & 2: AI writes story + splits into scenes following exact formula
+      if (!currentMeta || scenes.length === 0) {
+        updateProgress(1, 10, "AI sedang menulis cerita anak yang aman dan hangat...");
+        const storyRes = await fetch("/api/ai/story", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(activeForm),
+        });
+        const storyData = await storyRes.json();
+        if (!storyRes.ok) {
+          throw new Error(storyData.message || "Gagal membuat naskah cerita AI.");
+        }
+
+        updateProgress(2, 24, `Berhasil menyusun ${storyData.scenes.length} adegan sesuai skema durasi.`);
+        currentMeta = {
+          characterAppearance: storyData.characterAppearance,
+          moralMessage: storyData.moralMessage,
+          youtubeDescription: storyData.youtubeDescription,
+          wordCount: storyData.wordCount,
+          sceneDurationSec: storyData.sceneDurationSec,
+        };
+        scenes = storyData.scenes.map((s: Omit<SceneItem, "id">) => ({
+          ...s,
+          id: `${jobId}-sc-${s.sceneNumber}`,
+        }));
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
+      if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+
+      // STAGE 3: Generate 1 character reference image
+      if (!characterSheetUrl) {
+        updateProgress(3, 32, "AI sedang membuat 1 gambar acuan karakter utama...");
+        const refImg = await fetchImageWithRetry(
+          {
+            prompt: `${currentMeta.characterAppearance}. Character name: ${activeForm.mainCharacter}`,
+            aspectRatio: "1:1",
+            isCharacterSheet: true,
+            artStyle: activeForm.artStyle,
+          },
+          2
+        );
+        characterSheetUrl = refImg.dataUrl;
+        characterSheetBase64 = refImg.base64;
+        characterSheetMime = refImg.mimeType;
+      }
+
+      if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+
+      // STAGE 4: Generate cover + every scene consistently using character reference
+      const totalImgSteps = scenes.length + 1;
+      for (let i = 0; i < scenes.length; i++) {
+        if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+        if (!scenes[i].imageUrl) {
+          const pct = 36 + Math.round(((i + 1) / totalImgSteps) * 40);
+          updateProgress(4, pct, `Menggambar adegan ${i + 1} dari ${scenes.length}...`);
+          const imgRes = await fetchImageWithRetry(
+            {
+              prompt: scenes[i].imagePrompt,
+              aspectRatio: "16:9",
+              referenceImageBase64: characterSheetBase64 || undefined,
+              referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
+              artStyle: activeForm.artStyle,
+            },
+            2
+          );
+          scenes[i] = { ...scenes[i], imageUrl: imgRes.dataUrl };
+        }
+      }
+
+      if (!coverUrl) {
+        updateProgress(4, 78, "Membuat gambar sampul cerita...");
+        const coverRes = await fetchImageWithRetry(
+          {
+            prompt: `Book cover illustration for children's story "${activeForm.title}". ${currentMeta.characterAppearance}. Joyful, inviting composition.`,
+            aspectRatio: "16:9",
+            referenceImageBase64: characterSheetBase64 || undefined,
+            referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
+            artStyle: activeForm.artStyle,
+          },
+          2
+        );
+        coverUrl = coverRes.dataUrl;
+      }
+
+      if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+
+      // STAGE 5: Indonesian voice narrator per scene (Gemini TTS with graceful fallback to browser speech)
+      updateProgress(5, 84, "Membuat suara narator Bahasa Indonesia dan subtitle...");
+      const maxTtsScenes = Math.min(scenes.length, 6);
+      for (let i = 0; i < maxTtsScenes; i++) {
+        if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+        if (!scenes[i].audioUrl && scenes[i].narration) {
+          updateProgress(
+            5,
+            84 + Math.round(((i + 1) / maxTtsScenes) * 10),
+            `Membuat suara narator adegan ${i + 1} dari ${scenes.length}...`
+          );
+          try {
+            const ttsRes = await fetch("/api/ai/tts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text: scenes[i].narration }),
+            });
+            if (ttsRes.ok) {
+              const ttsData = await ttsRes.json();
+              scenes[i] = { ...scenes[i], audioUrl: ttsData.dataUrl };
+            }
+          } catch {
+            // Player smoothly falls back to Indonesian Web SpeechSynthesis if TTS unavailable
+          }
+        }
+      }
+
+      // STAGE 6: Finalize and save locally to IndexedDB
+      updateProgress(6, 98, "Menyimpan cerita, adegan, gambar, dan subtitle ke perangkat...");
+      const createdAt = new Date().toISOString();
+      const folderName = sanitizeFolderName(activeForm.title, createdAt);
+      const newStory: StoryItem = {
+        id: jobId,
+        title: activeForm.title.trim(),
+        mainCharacter: activeForm.mainCharacter.trim(),
+        characterAppearance: currentMeta.characterAppearance,
+        ageGroup: activeForm.ageGroup,
+        durationSec: activeForm.durationSec,
+        sceneDurationSec: currentMeta.sceneDurationSec,
+        artStyle: activeForm.artStyle,
+        moralMessage: currentMeta.moralMessage,
+        youtubeDescription: currentMeta.youtubeDescription,
+        wordCount: currentMeta.wordCount,
+        coverUrl: coverUrl || scenes[0]?.imageUrl || APP_ICON_URL,
+        characterSheetUrl: characterSheetUrl || undefined,
+        scenes,
+        createdAt,
+        folderName,
+        folderLocation: folderSettings.activeFolderPath,
+        estimatedSizeMb: currentPlan.estimatedSizeMb,
+        isFavorite: false,
+      };
+
+      await saveStory(newStory);
+      saveCheckpoint(null);
+      setCheckpoint(null);
+      setStage(6);
+      setPercent(100);
+      setStatusMessage("Dongeng animasi siap diputar dan disimpan sebagai video MP4!");
+      setFinishedStory(newStory);
+      onStoryCreated(newStory);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Terjadi kesalahan saat membuat cerita.";
+      setErrorBanner(msg);
+      updateProgress(stage || 1, percent || 10, "Proses terhenti — kemajuan disimpan.", msg);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  if (isGenerating || (checkpoint && errorBanner && !finishedStory)) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-5">
+        <div className="rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10">
+          <div className="flex items-center gap-3.5">
+            <div className="h-14 w-14 overflow-hidden rounded-[16px] bg-[#6C4CF1]/10 shrink-0">
+              <img
+                src={checkpoint?.characterSheetUrl || APP_ICON_URL}
+                alt="Proses AI"
+                className="h-full w-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h2 className="font-display text-[22px] font-bold text-[#33261A]">
+                {errorBanner ? "Proses Dijeda" : "Membuat Dongeng Animasi"}
+              </h2>
+              <p className="truncate text-[14px] text-[#6E5D4E]">{form.title || checkpoint?.form.title}</p>
+            </div>
+            <span className="font-display text-[22px] font-bold text-[#6C4CF1] tabular-nums">
+              {percent}%
+            </span>
+          </div>
+
+          <div className="mt-5 h-3.5 w-full overflow-hidden rounded-full bg-[#FFF1B8]">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#6C4CF1] to-[#2FA8FF] transition-all duration-300"
+              style={{ width: `${Math.max(4, percent)}%` }}
+            />
+          </div>
+
+          <p className="mt-3 text-[15px] font-semibold text-[#33261A]">{statusMessage}</p>
+
+          {errorBanner && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-[14px] bg-amber-50 p-4 text-[14px] text-amber-900 border border-amber-200">
+              {navigator.onLine ? (
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              ) : (
+                <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              )}
+              <div className="space-y-1">
+                <p className="font-bold">Belum berhasil melanjutkan</p>
+                <p>{errorBanner}</p>
+                <p className="text-[13px] text-amber-800">
+                  Catatan: Jika kunci API gambar belum aktif berbayar, periksa panel Settings &gt; Secrets atau coba tombol Contoh Cerita Miko di Beranda.
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-5 space-y-2.5">
+            {PIPELINE_STAGES.map((st) => {
+              const done = stage > st.num || percent === 100;
+              const active = stage === st.num && !done && isGenerating;
+              return (
+                <div
+                  key={st.num}
+                  className={`flex items-center gap-3 rounded-[14px] px-3.5 py-2.5 text-[14px] ${
+                    done
+                      ? "bg-emerald-50 text-emerald-900"
+                      : active
+                      ? "bg-[#6C4CF1]/10 text-[#6C4CF1] font-bold"
+                      : "bg-[#FFF8EC] text-[#6E5D4E]"
+                  }`}
+                >
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white text-[13px] font-bold tabular-nums shadow-xs">
+                    {done ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : st.num}
+                  </span>
+                  <span>
+                    Tahap {st.num}: {st.title}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-6 flex flex-wrap gap-3">
+            {isGenerating ? (
+              <button
+                type="button"
+                onClick={() => {
+                  cancelRef.current = true;
+                }}
+                className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] border border-[#33261A]/20 bg-white px-5 text-[15px] font-bold text-[#33261A]"
+              >
+                <span>Jeda Proses</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => runPipeline(checkpoint)}
+                  className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
+                >
+                  <RefreshCw className="h-5 w-5" />
+                  <span>Lanjutkan</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveCheckpoint(null);
+                    setCheckpoint(null);
+                    setErrorBanner("");
+                    setStage(0);
+                    setPercent(0);
+                  }}
+                  className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] border border-[#33261A]/20 bg-white px-5 text-[15px] font-bold text-[#33261A]"
+                >
+                  <RotateCcw className="h-5 w-5" />
+                  <span>Ubah Cerita</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (finishedStory) {
+    return (
+      <div className="mx-auto max-w-2xl rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10 text-center space-y-5">
+        <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
+          <img
+            src={finishedStory.coverUrl}
+            alt={finishedStory.title}
+            className="aspect-video w-full object-cover"
+            referrerPolicy="no-referrer"
+          />
+        </div>
+        <div>
+          <p className="text-[13px] font-bold text-[#6C4CF1]">Selesai Dibuat &amp; Tersimpan Lokal</p>
+          <h2 className="mt-1 font-display text-[26px] font-bold text-[#33261A]">
+            {finishedStory.title}
+          </h2>
+          <p className="mt-1 text-[14px] text-[#6E5D4E]">
+            {finishedStory.scenes.length} adegan · {finishedStory.wordCount} kata · {finishedStory.durationSec} detik
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-3 sm:flex-row">
+          <button
+            type="button"
+            onClick={() => onPlayStory(finishedStory)}
+            className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[16px] font-bold text-white hover:bg-[#5436D6]"
+          >
+            <Play className="h-5 w-5 fill-current" />
+            <span>Putar Animasi</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFinishedStory(null);
+              setForm({
+                title: "",
+                mainCharacter: "",
+                ageGroup: "6-8 tahun",
+                durationSec: 30,
+                artStyle: "Kartun 2D",
+                moralMessage: "",
+              });
+            }}
+            className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
+          >
+            <Sparkles className="h-5 w-5" />
+            <span>Buat Cerita Baru</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-4xl pb-24 lg:pb-10">
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-[26px] font-bold text-[#33261A]">Buat Cerita Baru</h1>
+          <p className="text-[15px] text-[#6E5D4E]">
+            Isi 6 langkah singkat, lalu AI membuat cerita dan animasi buku ceritanya.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleRandomIdea}
+          className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] border border-[#6C4CF1]/25 bg-white px-5 text-[15px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
+        >
+          <Shuffle className="h-5 w-5" />
+          <span>Acak Ide</span>
+        </button>
+      </div>
+
+      {checkpoint && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-[#FFF1B8] p-4 border border-[#FFC93D]">
+          <div className="min-w-0">
+            <p className="text-[14px] font-bold text-[#33261A]">Ada cerita yang belum selesai</p>
+            <p className="truncate text-[13px] text-[#5C4B3B]">{checkpoint.form.title}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => runPipeline(checkpoint)}
+            className="flex min-h-[48px] items-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white"
+          >
+            <RefreshCw className="h-4 w-4" />
+            <span>Lanjutkan</span>
+          </button>
+        </div>
+      )}
+
+      {formError && (
+        <div className="mb-4 rounded-[14px] bg-red-50 p-3.5 text-[14px] font-semibold text-red-800 border border-red-200">
+          {formError}
+        </div>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-2">
+        {/* Langkah 1 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
+          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
+            1. Judul atau ide cerita
+          </label>
+          <textarea
+            rows={2}
+            value={form.title}
+            onChange={(e) => setForm({ ...form, title: e.target.value })}
+            placeholder="Contoh: Anak yang baik hati mengembalikan uang yang ditemukan di jalan"
+            className="w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 p-3.5 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+          />
+          <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
+            Bebas menulis ide apa saja. AI otomatis menjaga cerita tetap aman untuk anak.
+          </p>
+        </div>
+
+        {/* Langkah 2 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
+          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
+            2. Karakter utama
+          </label>
+          <input
+            type="text"
+            value={form.mainCharacter}
+            onChange={(e) => setForm({ ...form, mainCharacter: e.target.value })}
+            placeholder="Contoh: Miko si kucing oranye, harimau, robot, anak bernama Budi"
+            className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+          />
+        </div>
+
+        {/* Langkah 3 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
+          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">3. Umur anak</p>
+          <div className="grid grid-cols-3 gap-2">
+            {AGE_GROUPS.map((age) => {
+              const active = form.ageGroup === age;
+              return (
+                <button
+                  key={age}
+                  type="button"
+                  onClick={() => setForm({ ...form, ageGroup: age })}
+                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-2 text-center text-[14px] font-bold transition ${
+                    active
+                      ? "bg-[#6C4CF1] text-white shadow-xs"
+                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                  }`}
+                >
+                  {age}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Langkah 5 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
+          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">5. Gaya gambar</p>
+          <div className="grid grid-cols-3 gap-2">
+            {ART_STYLES.map((st) => {
+              const active = form.artStyle === st.id;
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => setForm({ ...form, artStyle: st.id })}
+                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-2 text-center text-[14px] font-bold transition ${
+                    active
+                      ? "bg-[#2FA8FF] text-white shadow-xs"
+                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#2FA8FF]/15"
+                  }`}
+                >
+                  {st.id}
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-2 text-[13px] text-[#6E5D4E]">
+            {ART_STYLES.find((s) => s.id === form.artStyle)?.desc}
+          </p>
+        </div>
+
+        {/* Langkah 4 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
+          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">4. Durasi video</p>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            {DURATION_OPTIONS.map((d) => {
+              const active = form.durationSec === d.seconds;
+              return (
+                <button
+                  key={d.seconds}
+                  type="button"
+                  onClick={() => setForm({ ...form, durationSec: d.seconds })}
+                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-3 text-[15px] font-bold transition tabular-nums ${
+                    active
+                      ? "bg-[#6C4CF1] text-white shadow-xs"
+                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                  }`}
+                >
+                  {d.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-4 rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
+            {plan.sceneCount} adegan, sekitar {formatIndonesianNumber(plan.wordCount)} kata,{" "}
+            {plan.aiImagesCount} gambar dibuat AI, video sekitar {plan.estimatedSizeMb} MB
+          </div>
+          <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
+            Hitungan otomatis: 1 adegan berdurasi {plan.sceneDurationSec} detik · Termasuk 1 gambar acuan karakter &amp; 1 sampul.
+          </p>
+        </div>
+
+        {/* Langkah 6 */}
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
+          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
+            6. Pesan moral <span className="font-sans text-[14px] font-normal text-[#6E5D4E]">(boleh kosong)</span>
+          </label>
+          <input
+            type="text"
+            value={form.moralMessage}
+            onChange={(e) => setForm({ ...form, moralMessage: e.target.value })}
+            placeholder="Contoh: Kejujuran membuat hati tenang dan disayang banyak orang."
+            className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+          />
+        </div>
+      </div>
+
+      {/* Big sticky orange BUAT ANIMASI button */}
+      <div className="sticky bottom-[82px] z-20 mt-5">
+        <button
+          type="button"
+          onClick={() => runPipeline(null)}
+          className="flex min-h-[60px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[18px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
+        >
+          <Film className="h-6 w-6" />
+          <span>BUAT ANIMASI</span>
+        </button>
+      </div>
+    </div>
+  );
+}

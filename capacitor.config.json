@@ -1,0 +1,13 @@
+{
+  "appId": "com.dongenganimasi.ai",
+  "appName": "Dongeng Animasi AI",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ais-pre-kwjoqvx3uths3zxnuzyc2y-988755227097.asia-northeast1.run.app",
+    "cleartext": false
+  },
+  "android": {
+    "backgroundColor": "#FFF8EC",
+    "allowMixedContent": false
+  }
+}

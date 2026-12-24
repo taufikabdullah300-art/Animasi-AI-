@@ -1,0 +1,129 @@
+@import "tailwindcss";
+
+:root {
+  --color-purple: #6C4CF1;
+  --color-purple-dark: #5436D6;
+  --color-blue: #2FA8FF;
+  --color-orange: #FF8A3D;
+  --color-orange-dark: #EA7121;
+  --color-yellow: #FFC93D;
+  --color-yellow-soft: #FFF1B8;
+  --color-cream: #FFF8EC;
+  --color-cream-card: #FFFFFF;
+  --color-ink: #33261A;
+  --color-ink-muted: #6E5D4E;
+  --color-border: rgba(51, 38, 26, 0.12);
+}
+
+html {
+  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  background-color: var(--color-cream);
+  color: var(--color-ink);
+  scroll-behavior: smooth;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: 'Fredoka', 'Nunito', system-ui, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Gentle storybook motion & particles (compositor-only) */
+@keyframes ken-burns-in {
+  0% { transform: scale(1) translate3d(0, 0, 0); }
+  100% { transform: scale(1.11) translate3d(-1.5%, -1%, 0); }
+}
+
+@keyframes ken-burns-pan {
+  0% { transform: scale(1.08) translate3d(-2%, 0, 0); }
+  100% { transform: scale(1.08) translate3d(2%, -1%, 0); }
+}
+
+@keyframes ken-burns-out {
+  0% { transform: scale(1.12) translate3d(1%, -1%, 0); }
+  100% { transform: scale(1.01) translate3d(0, 0, 0); }
+}
+
+@keyframes pop-in {
+  0% { opacity: 0; transform: scale(0.75) translate3d(0, 10px, 0); }
+  70% { opacity: 1; transform: scale(1.04) translate3d(0, 0, 0); }
+  100% { opacity: 1; transform: scale(1) translate3d(0, 0, 0); }
+}
+
+@keyframes float-gentle {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -10px, 0); }
+}
+
+@keyframes drift-particle {
+  0% { opacity: 0; transform: translate3d(0, -12px, 0) rotate(0deg); }
+  15% { opacity: 0.9; }
+  85% { opacity: 0.85; }
+  100% { opacity: 0; transform: translate3d(28px, 140px, 0) rotate(25deg); }
+}
+
+@keyframes rain-drop {
+  0% { opacity: 0; transform: translate3d(0, -20px, 0); }
+  20% { opacity: 0.7; }
+  100% { opacity: 0; transform: translate3d(-18px, 220px, 0); }
+}
+
+@keyframes cloud-drift {
+  0% { transform: translate3d(-15%, 0, 0); }
+  100% { transform: translate3d(115%, 0, 0); }
+}
+
+@keyframes heart-rise {
+  0% { opacity: 0; transform: translate3d(0, 20px, 0) scale(0.7); }
+  25% { opacity: 0.95; }
+  100% { opacity: 0; transform: translate3d(12px, -110px, 0) scale(1.15); }
+}
+
+@keyframes twinkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+@keyframes fade-slide-up {
+  from { opacity: 0; transform: translate3d(0, 12px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.animate-ken-burns-in { animation: ken-burns-in 9s ease-out forwards; }
+.animate-ken-burns-pan { animation: ken-burns-pan 9s ease-in-out forwards; }
+.animate-ken-burns-out { animation: ken-burns-out 9s ease-out forwards; }
+.animate-pop-in { animation: pop-in 0.38s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+.animate-float-gentle { animation: float-gentle 3.6s ease-in-out infinite; }
+.animate-fade-slide-up { animation: fade-slide-up 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(108, 76, 241, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(108, 76, 241, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ken-burns-in,
+  .animate-ken-burns-pan,
+  .animate-ken-burns-out,
+  .animate-float-gentle,
+  .animate-pop-in {
+    animation: none !important;
+  }
+}

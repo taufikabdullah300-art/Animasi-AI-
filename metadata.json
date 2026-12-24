@@ -1,0 +1,6 @@
+{
+  "name": "Dongeng Animasi AI",
+  "description": "Aplikasi pembuat cerita anak lengkap dan video animasi buku cerita bergerak bersuara Bahasa Indonesia dengan subtitle otomatis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,510 @@
+import dotenv from "dotenv";
+import express from "express";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { GoogleGenAI } from "@google/genai";
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = "0.0.0.0";
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+});
+
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: "v1beta",
+  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+});
+
+const app = express();
+app.use(express.json({ limit: "25mb" }));
+
+interface SceneSlot {
+  sceneNumber: number;
+  role: string;
+  targetWords: number;
+  durationSec: number;
+}
+
+function getSceneRoleForCount(sceneNumber: number, total: number): string {
+  const ranges: Record<number, Array<[number, number, string]>> = {
+    6: [
+      [1, 1, "Pembuka"],
+      [2, 2, "Masalah"],
+      [3, 4, "Usaha"],
+      [5, 5, "Penyelesaian"],
+      [6, 6, "Pesan Moral"],
+    ],
+    12: [
+      [1, 2, "Pembuka"],
+      [3, 4, "Masalah"],
+      [5, 8, "Usaha"],
+      [9, 11, "Penyelesaian"],
+      [12, 12, "Pesan Moral"],
+    ],
+    23: [
+      [1, 3, "Pembuka"],
+      [4, 8, "Masalah"],
+      [9, 16, "Usaha"],
+      [17, 21, "Penyelesaian"],
+      [22, 23, "Pesan Moral"],
+    ],
+    38: [
+      [1, 6, "Pembuka"],
+      [7, 13, "Masalah"],
+      [14, 27, "Usaha"],
+      [28, 34, "Penyelesaian"],
+      [35, 38, "Pesan Moral"],
+    ],
+    60: [
+      [1, 9, "Pembuka"],
+      [10, 21, "Masalah"],
+      [22, 42, "Usaha"],
+      [43, 54, "Penyelesaian"],
+      [55, 60, "Pesan Moral"],
+    ],
+    120: [
+      [1, 18, "Pembuka"],
+      [19, 42, "Masalah"],
+      [43, 84, "Usaha"],
+      [85, 108, "Penyelesaian"],
+      [109, 120, "Pesan Moral"],
+    ],
+  };
+
+  const spec = ranges[total];
+  if (spec) {
+    for (const [start, end, role] of spec) {
+      if (sceneNumber >= start && sceneNumber <= end) return role;
+    }
+  }
+  const ratio = sceneNumber / total;
+  if (ratio <= 0.16) return "Pembuka";
+  if (ratio <= 0.35) return "Masalah";
+  if (ratio <= 0.7) return "Usaha";
+  if (ratio <= 0.9) return "Penyelesaian";
+  return "Pesan Moral";
+}
+
+function getDurationPlan(durationSec: number) {
+  const sec = Number(durationSec) || 30;
+  let sceneDurationSec = 5;
+  if (sec <= 60) sceneDurationSec = 5;
+  else if (sec <= 300) sceneDurationSec = 8;
+  else sceneDurationSec = 10;
+
+  const sceneCount = Math.ceil(sec / sceneDurationSec);
+  const totalWords = Math.round(sec * 2.2);
+  const wordsPerScene = Math.max(8, Math.round(totalWords / sceneCount));
+  return { durationSec: sec, sceneDurationSec, sceneCount, totalWords, wordsPerScene };
+}
+
+function mapGeminiError(err: unknown): { status: number; code: string; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes("api_key_invalid") || lower.includes("permission_denied") || lower.includes("403")) {
+    return {
+      status: 403,
+      code: "API_KEY_INVALID",
+      message: "Kunci AI belum tersedia atau tidak aktif. Periksa pengaturan kunci API di panel Settings > Secrets.",
+    };
+  }
+  if (lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("429")) {
+    return {
+      status: 429,
+      code: "RESOURCE_EXHAUSTED",
+      message: "Kuota AI sedang penuh atau model gambar memerlukan kunci API berbayar. Coba lagi sebentar atau periksa Settings > Secrets.",
+    };
+  }
+  return {
+    status: 502,
+    code: "UPSTREAM_ERROR",
+    message: `Layanan AI sedang mengalami kendala: ${raw.slice(0, 180)}`,
+  };
+}
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+  });
+});
+
+app.post("/api/ai/story", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "API_KEY_INVALID",
+        message: "Kunci Gemini API belum diatur di server (Settings > Secrets).",
+      });
+      return;
+    }
+
+    const { title, mainCharacter, ageGroup, durationSec, artStyle, moralMessage } = req.body ?? {};
+    const cleanTitle = String(title ?? "").trim().slice(0, 160);
+    const cleanChar = String(mainCharacter ?? "").trim().slice(0, 140);
+    const cleanAge = String(ageGroup ?? "6-8 tahun").trim();
+    const cleanStyle = String(artStyle ?? "Kartun 2D").trim();
+    const cleanMoral = String(moralMessage ?? "").trim().slice(0, 200);
+
+    if (!cleanTitle || !cleanChar) {
+      res.status(400).json({ message: "Judul cerita dan karakter utama wajib diisi." });
+      return;
+    }
+
+    const plan = getDurationPlan(Number(durationSec));
+    const slots: SceneSlot[] = Array.from({ length: plan.sceneCount }, (_, idx) => ({
+      sceneNumber: idx + 1,
+      role: getSceneRoleForCount(idx + 1, plan.sceneCount),
+      targetWords: plan.wordsPerScene,
+      durationSec: plan.sceneDurationSec,
+    }));
+
+    const batchSize = plan.sceneCount <= 23 ? plan.sceneCount : 20;
+    const allScenes: Array<{
+      sceneNumber: number;
+      role: string;
+      narration: string;
+      dialogue: string;
+      speaker: string;
+      imagePrompt: string;
+      musicMood: string;
+      effectType: "awan" | "bintang" | "daun" | "hujan" | "hati" | "none";
+      durationSec: number;
+    }> = [];
+
+    let finalMoral = cleanMoral;
+    let characterAppearance = "";
+    let youtubeDescription = "";
+
+    const styleDesc =
+      cleanStyle === "Buku Cerita"
+        ? "warm classic illustrated watercolor & ink children's picture book style, soft textures, expressive storybook characters"
+        : cleanStyle === "3D Lucu"
+        ? "cute clean stylized 3D animated movie frame look, soft cinematic lighting, big expressive friendly eyes, rounded shapes"
+        : "clean 2D cartoon children's storybook style, thick crisp dark outlines, bright cheerful colors, flat cel shading";
+
+    for (let start = 0; start < slots.length; start += batchSize) {
+      const batch = slots.slice(start, start + batchSize);
+      const isFirst = start === 0;
+      const isLast = start + batchSize >= slots.length;
+      const prevSummary = allScenes.length
+        ? `Ringkasan adegan terakhir sebelumnya: Adegan ${allScenes[allScenes.length - 1].sceneNumber} (${allScenes[allScenes.length - 1].role}): ${allScenes[allScenes.length - 1].narration}`
+        : "";
+
+      const promptText = [
+        `Buat naskah cerita anak berbahasa Indonesia sederhana, hangat, dan imajinatif.`,
+        `Judul cerita: "${cleanTitle}"`,
+        `Karakter utama: "${cleanChar}"`,
+        `Kelompok umur anak: ${cleanAge}`,
+        `Gaya gambar: ${cleanStyle} (${styleDesc})`,
+        `Total durasi video: ${plan.durationSec} detik (${plan.sceneCount} adegan, target total ~${plan.totalWords} kata narasi).`,
+        cleanMoral
+          ? `Pesan moral yang harus disampaikan di akhir: "${cleanMoral}"`
+          : `Buat satu pesan moral positif yang sesuai untuk anak-anak di akhir cerita.`,
+        prevSummary,
+        `Kerjakan HANYA adegan berikut ini (jumlah ${batch.length} adegan):`,
+        batch.map((s) => `- Adegan ${s.sceneNumber} | Fungsi: ${s.role} | Target kata narasi: ~${s.targetWords} kata`).join("\n"),
+        `ATURAN WAJIB KEAMANAN ANAK: Dilarang keras kekerasan sadis, darah, kata kasar, horor menakutkan, bullying kejam, atau hal dewasa.`,
+        `ATURAN GAMBAR: Untuk setiap adegan, tulis "imagePrompt" dalam Bahasa Inggris yang detail untuk generator gambar AI: karakter utama besar dan mudah dilihat anak, konsisten dengan ciri fisik karakter utama, latar Indonesia/hangat sesuai cerita, TANPA teks acak, TANPA watermark, TANPA gelembung dialog.`,
+        isFirst
+          ? `Tulis juga "characterAppearance" (Bahasa Inggris, deskripsi visual konsisten 1 kalimat: bentuk, warna rambut/bulu, pakaian, aksesoris khas karakter utama) dan "youtubeDescription" (Bahasa Indonesia ramah orang tua).`
+          : "",
+        isLast ? `Tulis juga "moralMessage" final dalam Bahasa Indonesia 1 kalimat hangat.` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-helium",
+        input: promptText,
+        system_instruction:
+          "Anda adalah penulis buku cerita anak profesional Indonesia. Tulis kalimat pendek, jelas, hangat, ramah dibacakan suara narator pelan untuk anak-anak. Patuhi struktur JSON persis seperti skema.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              characterAppearance: {
+                type: "string",
+                description: "Consistent visual appearance of the main character in English for image prompts.",
+              },
+              moralMessage: {
+                type: "string",
+                description: "Warm 1-sentence moral message in Indonesian.",
+              },
+              youtubeDescription: {
+                type: "string",
+                description: "Friendly video description in Indonesian for YouTube/sharing.",
+              },
+              scenes: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    sceneNumber: { type: "integer" },
+                    role: { type: "string" },
+                    narration: { type: "string" },
+                    dialogue: { type: "string" },
+                    speaker: { type: "string" },
+                    imagePrompt: { type: "string" },
+                    musicMood: { type: "string" },
+                    effectType: {
+                      type: "string",
+                      enum: ["awan", "bintang", "daun", "hujan", "hati", "none"],
+                    },
+                  },
+                  required: [
+                    "sceneNumber",
+                    "role",
+                    "narration",
+                    "dialogue",
+                    "speaker",
+                    "imagePrompt",
+                    "musicMood",
+                    "effectType",
+                  ],
+                },
+              },
+            },
+            required: ["scenes"],
+          },
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        throw new Error("Respons cerita AI kosong.");
+      }
+
+      const parsed = JSON.parse(rawJson) as {
+        characterAppearance?: string;
+        moralMessage?: string;
+        youtubeDescription?: string;
+        scenes: Array<{
+          sceneNumber: number;
+          role: string;
+          narration: string;
+          dialogue: string;
+          speaker: string;
+          imagePrompt: string;
+          musicMood: string;
+          effectType: "awan" | "bintang" | "daun" | "hujan" | "hati" | "none";
+        }>;
+      };
+
+      if (isFirst) {
+        characterAppearance = parsed.characterAppearance || cleanChar;
+        youtubeDescription =
+          parsed.youtubeDescription ||
+          `Dongeng anak seru berjudul "${cleanTitle}" bersama ${cleanChar}. Cocok ditonton sebelum tidur!`;
+      }
+      if (isLast && parsed.moralMessage) {
+        finalMoral = parsed.moralMessage;
+      }
+
+      batch.forEach((slot, i) => {
+        const s = parsed.scenes[i] ?? parsed.scenes[parsed.scenes.length - 1];
+        allScenes.push({
+          sceneNumber: slot.sceneNumber,
+          role: slot.role,
+          narration: s?.narration || "",
+          dialogue: s?.dialogue || "",
+          speaker: s?.speaker || cleanChar,
+          imagePrompt: s?.imagePrompt || `${styleDesc}, ${cleanChar}, friendly children storybook scene`,
+          musicMood: s?.musicMood || "ceria lembut",
+          effectType: s?.effectType || "bintang",
+          durationSec: slot.durationSec,
+        });
+      });
+    }
+
+    const wordCount = allScenes.reduce(
+      (sum, sc) => sum + sc.narration.split(/\s+/).filter(Boolean).length,
+      0
+    );
+
+    res.json({
+      title: cleanTitle,
+      mainCharacter: cleanChar,
+      characterAppearance: characterAppearance || cleanChar,
+      ageGroup: cleanAge,
+      durationSec: plan.durationSec,
+      sceneDurationSec: plan.sceneDurationSec,
+      artStyle: cleanStyle,
+      moralMessage: finalMoral || "Kebaikan hati selalu membawa kebahagiaan untuk semua orang.",
+      youtubeDescription,
+      wordCount,
+      scenes: allScenes,
+    });
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
+  }
+});
+
+app.post("/api/ai/image", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "API_KEY_INVALID",
+        message: "Kunci Gemini API belum diatur di server (Settings > Secrets).",
+      });
+      return;
+    }
+
+    const { prompt, aspectRatio, referenceImageBase64, referenceMimeType, isCharacterSheet, artStyle } =
+      req.body ?? {};
+    const cleanPrompt = String(prompt ?? "").trim();
+    if (!cleanPrompt) {
+      res.status(400).json({ message: "Deskripsi gambar kosong." });
+      return;
+    }
+
+    const ratio = ["16:9", "9:16", "1:1", "4:3", "3:4"].includes(aspectRatio) ? aspectRatio : "16:9";
+    const styleClause =
+      artStyle === "Buku Cerita"
+        ? "warm watercolor and ink children's picture book illustration"
+        : artStyle === "3D Lucu"
+        ? "cute stylized 3D animated children's film illustration, rounded friendly forms"
+        : "clean 2D cartoon children's storybook illustration, bold dark outlines, vibrant cheerful colors";
+
+    const fullPrompt = isCharacterSheet
+      ? `${styleClause}. Single character reference turnaround portrait centered on a soft plain cream background. Large clear view of the main character: ${cleanPrompt}. Strictly child-safe, friendly expression, zero text, no labels, no watermark.`
+      : `${styleClause}. Keep the exact same character face, colors, clothing, scarf, and art style as the reference image. Make the main character large and easy for young children to see. Scene description: ${cleanPrompt}. Strictly child-safe, high detail, sharp clean lines, zero text, no speech bubbles, no watermark.`;
+
+    const inputPayload =
+      referenceImageBase64 && referenceMimeType && !isCharacterSheet
+        ? [
+            {
+              type: "image" as const,
+              data: String(referenceImageBase64),
+              mime_type: String(referenceMimeType),
+            },
+            {
+              type: "text" as const,
+              text: fullPrompt,
+            },
+          ]
+        : fullPrompt;
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-3.1-flash-lite-image",
+      input: inputPayload,
+      response_format: {
+        type: "image",
+        aspect_ratio: ratio,
+      },
+      store: false,
+    });
+
+    const img = interaction.output_image;
+    if (!img?.data) {
+      throw new Error("AI tidak mengembalikan gambar.");
+    }
+
+    const mimeType = img.mime_type || "image/png";
+    res.json({
+      mimeType,
+      base64: img.data,
+      dataUrl: `data:${mimeType};base64,${img.data}`,
+    });
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
+  }
+});
+
+app.post("/api/ai/tts", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "API_KEY_INVALID",
+        message: "Kunci Gemini API belum diatur di server (Settings > Secrets).",
+      });
+      return;
+    }
+
+    const { text } = req.body ?? {};
+    const cleanText = String(text ?? "").trim().slice(0, 1200);
+    if (!cleanText) {
+      res.status(400).json({ message: "Teks narasi kosong." });
+      return;
+    }
+
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.8-flash-lite-tts",
+      input: [
+        {
+          type: "text",
+          text: cleanText,
+          annotations: [
+            {
+              type: "speech_metadata",
+              style: "Warm, gentle, clear Indonesian children's storybook narrator, slow friendly pace",
+            },
+          ],
+        },
+      ],
+      response_format: { type: "audio" },
+      generation_config: {
+        speech_config: [
+          {
+            language: "id-ID",
+            voice: "Kore",
+          },
+        ],
+      },
+      store: false,
+    });
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      throw new Error("AI tidak mengembalikan audio narator.");
+    }
+
+    res.json({
+      mimeType: "audio/wav",
+      base64: audio.data,
+      dataUrl: `data:audio/wav;base64,${audio.data}`,
+    });
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
+  }
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, "dist");
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get("*", (_req, res) => {
+        res.sendFile(path.join(distDir, "index.html"));
+      });
+    }
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`Dongeng Animasi AI berjalan di http://${HOST}:${PORT}`);
+  });
+}
+
+startServer();
