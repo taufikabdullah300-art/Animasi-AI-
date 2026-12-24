@@ -32,7 +32,57 @@ import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
 
 const SERVER_URL_KEY = "dongeng_ai_server_url_v1";
+const IMAGE_SOURCE_KEY = "dongeng_ai_image_source_v1";
 const DEFAULT_PUBLISHED_URL = "https://dongeng-animasi-ai.ai.studio";
+
+type ImageSource = "builtin" | "ai";
+
+const BUILTIN_ART_POOL = [
+  MIKO_IMAGES.scene1,
+  MIKO_IMAGES.scene2,
+  MIKO_IMAGES.scene3,
+  MIKO_IMAGES.scene4,
+  MIKO_IMAGES.scene5,
+];
+
+const BUILTIN_FRAMINGS: Array<{ pos: string; scale: number }> = [
+  { pos: "50% 45%", scale: 1.0 },
+  { pos: "28% 42%", scale: 1.14 },
+  { pos: "72% 45%", scale: 1.12 },
+  { pos: "50% 25%", scale: 1.16 },
+  { pos: "50% 62%", scale: 1.1 },
+];
+
+function applyBuiltInArtToScenes(scenes: SceneItem[]): SceneItem[] {
+  return scenes.map((sc, i) => {
+    if (sc.imageUrl) return sc;
+    const framing = BUILTIN_FRAMINGS[i % BUILTIN_FRAMINGS.length];
+    return {
+      ...sc,
+      imageUrl: BUILTIN_ART_POOL[i % BUILTIN_ART_POOL.length],
+      imageObjectPosition: sc.imageObjectPosition || framing.pos,
+      imageScale: sc.imageScale || framing.scale,
+    };
+  });
+}
+
+function getSavedImageSource(): ImageSource {
+  try {
+    const saved = localStorage.getItem(IMAGE_SOURCE_KEY);
+    if (saved === "ai" || saved === "builtin") return saved;
+  } catch {
+    // ignore
+  }
+  return "builtin";
+}
+
+function isBillingOrQuotaError(message: string): boolean {
+  return /berbayar|billing|kunci api|quota|kuota|429|403/i.test(message);
+}
+
+function isConnectionError(message: string): boolean {
+  return /belum terhubung|failed to fetch|network|cors|tidak dapat menjangkau/i.test(message);
+}
 
 function getApiBase(): string {
   try {
@@ -95,7 +145,18 @@ export function CreateStoryTab({
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
   const [serverStatusMsg, setServerStatusMsg] = useState("");
   const [checkingServer, setCheckingServer] = useState(false);
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [imageSource, setImageSource] = useState<ImageSource>(() => getSavedImageSource());
   const cancelRef = useRef(false);
+
+  const handleSelectImageSource = (src: ImageSource) => {
+    setImageSource(src);
+    try {
+      localStorage.setItem(IMAGE_SOURCE_KEY, src);
+    } catch {
+      // ignore
+    }
+  };
 
   const handleSaveAndTestServer = async () => {
     const cleaned = serverUrlInput.trim().replace(/\/$/, "");
@@ -127,36 +188,27 @@ export function CreateStoryTab({
     }
   };
 
-  const handleFinishWithBuiltInArt = async () => {
-    if (!checkpoint?.storyMeta || checkpoint.scenes.length === 0) return;
-    const pool = [
-      MIKO_IMAGES.scene1,
-      MIKO_IMAGES.scene2,
-      MIKO_IMAGES.scene3,
-      MIKO_IMAGES.scene4,
-      MIKO_IMAGES.scene5,
-    ];
-    const activeForm = checkpoint.form;
+  const handleFinishWithBuiltInArt = async (targetCp?: GenerationCheckpoint | null) => {
+    const cp = targetCp ?? checkpoint;
+    if (!cp?.storyMeta || cp.scenes.length === 0) return;
+    const activeForm = cp.form;
     const currentPlan = calculateStoryPlan(activeForm.durationSec);
-    const enrichedScenes: SceneItem[] = checkpoint.scenes.map((sc, i) => ({
-      ...sc,
-      imageUrl: sc.imageUrl || pool[i % pool.length],
-    }));
+    const enrichedScenes: SceneItem[] = applyBuiltInArtToScenes(cp.scenes);
 
     const createdAt = new Date().toISOString();
     const folderName = sanitizeFolderName(activeForm.title, createdAt);
     const newStory: StoryItem = {
-      id: checkpoint.id,
+      id: cp.id,
       title: activeForm.title.trim(),
       mainCharacter: activeForm.mainCharacter.trim(),
-      characterAppearance: checkpoint.storyMeta.characterAppearance,
+      characterAppearance: cp.storyMeta.characterAppearance,
       ageGroup: activeForm.ageGroup,
       durationSec: activeForm.durationSec,
-      sceneDurationSec: checkpoint.storyMeta.sceneDurationSec,
+      sceneDurationSec: cp.storyMeta.sceneDurationSec,
       artStyle: activeForm.artStyle,
-      moralMessage: checkpoint.storyMeta.moralMessage,
-      youtubeDescription: checkpoint.storyMeta.youtubeDescription,
-      wordCount: checkpoint.storyMeta.wordCount,
+      moralMessage: cp.storyMeta.moralMessage,
+      youtubeDescription: cp.storyMeta.youtubeDescription,
+      wordCount: cp.storyMeta.wordCount,
       coverUrl: enrichedScenes[0]?.imageUrl || APP_ICON_URL,
       characterSheetUrl: APP_ICON_URL,
       scenes: enrichedScenes,
@@ -210,14 +262,26 @@ export function CreateStoryTab({
         try {
           data = JSON.parse(text);
         } catch {
-          throw new Error("Server AI belum terhubung pada versi APK offline ini. Pastikan server publik sudah diatur.");
+          const connErr = new Error(
+            "Server AI belum terhubung pada versi APK offline ini. Pastikan server publik sudah diatur."
+          );
+          (connErr as Error & { nonRetryable?: boolean }).nonRetryable = true;
+          throw connErr;
         }
         if (!res.ok) {
-          throw new Error(data.message || "Gagal membuat gambar AI.");
+          const errMsg = data.message || "Gagal membuat gambar AI.";
+          const apiErr = new Error(errMsg);
+          if (res.status === 403 || res.status === 429 || isBillingOrQuotaError(errMsg)) {
+            (apiErr as Error & { nonRetryable?: boolean }).nonRetryable = true;
+          }
+          throw apiErr;
         }
         return data as { base64: string; mimeType: string; dataUrl: string };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
+        if ((lastErr as Error & { nonRetryable?: boolean }).nonRetryable) {
+          throw lastErr;
+        }
         if (attempt < maxRetry) {
           await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
         }
@@ -226,7 +290,10 @@ export function CreateStoryTab({
     throw lastErr || new Error("Gagal membuat gambar setelah 2 kali percobaan.");
   }
 
-  const runPipeline = async (resumeFrom?: GenerationCheckpoint | null) => {
+  const runPipeline = async (
+    resumeFrom?: GenerationCheckpoint | null,
+    overrideImageSource?: ImageSource
+  ) => {
     const activeForm = resumeFrom?.form ?? form;
     if (!activeForm.title.trim() || !activeForm.mainCharacter.trim()) {
       setFormError("Harap isi nomor 1 (Judul cerita) dan nomor 2 (Karakter utama).");
@@ -246,6 +313,7 @@ export function CreateStoryTab({
     setIsGenerating(true);
     cancelRef.current = false;
 
+    const activeImageSource = overrideImageSource ?? imageSource;
     const currentPlan = calculateStoryPlan(activeForm.durationSec);
     const jobId = resumeFrom?.id || `story-${Date.now()}`;
 
@@ -255,8 +323,12 @@ export function CreateStoryTab({
     let characterSheetBase64 = "";
     let characterSheetMime = "image/png";
     let coverUrl = resumeFrom?.coverUrl || "";
+    let currentStage = resumeFrom?.stage || 0;
+    let currentPercent = resumeFrom?.percent || 0;
 
     const updateProgress = (st: number, pct: number, msg: string, err?: string) => {
+      currentStage = st;
+      currentPercent = pct;
       setStage(st);
       setPercent(pct);
       setStatusMessage(msg);
@@ -322,35 +394,62 @@ export function CreateStoryTab({
 
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
-      // STAGE 3: Generate 1 character reference image
-      if (!characterSheetUrl) {
-        updateProgress(3, 32, "AI sedang membuat 1 gambar acuan karakter utama...");
-        const refImg = await fetchImageWithRetry(
-          {
-            prompt: `${currentMeta.characterAppearance}. Character name: ${activeForm.mainCharacter}`,
-            aspectRatio: "1:1",
-            isCharacterSheet: true,
-            artStyle: activeForm.artStyle,
-          },
-          2
-        );
-        characterSheetUrl = refImg.dataUrl;
-        characterSheetBase64 = refImg.base64;
-        characterSheetMime = refImg.mimeType;
-      }
+      // STAGE 3 & 4: Either free built-in illustrations or AI-generated images
+      if (activeImageSource === "builtin") {
+        updateProgress(3, 42, "Menyiapkan ilustrasi dongeng bawaan (gratis)...");
+        characterSheetUrl = characterSheetUrl || APP_ICON_URL;
+        await new Promise((r) => setTimeout(r, 200));
 
-      if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
-
-      // STAGE 4: Generate cover + every scene consistently using character reference
-      const totalImgSteps = scenes.length + 1;
-      for (let i = 0; i < scenes.length; i++) {
-        if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
-        if (!scenes[i].imageUrl) {
-          const pct = 36 + Math.round(((i + 1) / totalImgSteps) * 40);
-          updateProgress(4, pct, `Menggambar adegan ${i + 1} dari ${scenes.length}...`);
-          const imgRes = await fetchImageWithRetry(
+        updateProgress(4, 68, `Memasang ilustrasi bawaan ke ${scenes.length} adegan...`);
+        scenes = applyBuiltInArtToScenes(scenes);
+        coverUrl = coverUrl || scenes[0]?.imageUrl || APP_ICON_URL;
+        await new Promise((r) => setTimeout(r, 200));
+      } else {
+        // STAGE 3: Generate 1 character reference image
+        if (!characterSheetUrl) {
+          updateProgress(3, 32, "AI sedang membuat 1 gambar acuan karakter utama...");
+          const refImg = await fetchImageWithRetry(
             {
-              prompt: scenes[i].imagePrompt,
+              prompt: `${currentMeta.characterAppearance}. Character name: ${activeForm.mainCharacter}`,
+              aspectRatio: "1:1",
+              isCharacterSheet: true,
+              artStyle: activeForm.artStyle,
+            },
+            2
+          );
+          characterSheetUrl = refImg.dataUrl;
+          characterSheetBase64 = refImg.base64;
+          characterSheetMime = refImg.mimeType;
+        }
+
+        if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+
+        // STAGE 4: Generate cover + every scene consistently using character reference
+        const totalImgSteps = scenes.length + 1;
+        for (let i = 0; i < scenes.length; i++) {
+          if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
+          if (!scenes[i].imageUrl) {
+            const pct = 36 + Math.round(((i + 1) / totalImgSteps) * 40);
+            updateProgress(4, pct, `Menggambar adegan ${i + 1} dari ${scenes.length}...`);
+            const imgRes = await fetchImageWithRetry(
+              {
+                prompt: scenes[i].imagePrompt,
+                aspectRatio: "16:9",
+                referenceImageBase64: characterSheetBase64 || undefined,
+                referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
+                artStyle: activeForm.artStyle,
+              },
+              2
+            );
+            scenes[i] = { ...scenes[i], imageUrl: imgRes.dataUrl };
+          }
+        }
+
+        if (!coverUrl) {
+          updateProgress(4, 78, "Membuat gambar sampul cerita...");
+          const coverRes = await fetchImageWithRetry(
+            {
+              prompt: `Book cover illustration for children's story "${activeForm.title}". ${currentMeta.characterAppearance}. Joyful, inviting composition.`,
               aspectRatio: "16:9",
               referenceImageBase64: characterSheetBase64 || undefined,
               referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
@@ -358,23 +457,8 @@ export function CreateStoryTab({
             },
             2
           );
-          scenes[i] = { ...scenes[i], imageUrl: imgRes.dataUrl };
+          coverUrl = coverRes.dataUrl;
         }
-      }
-
-      if (!coverUrl) {
-        updateProgress(4, 78, "Membuat gambar sampul cerita...");
-        const coverRes = await fetchImageWithRetry(
-          {
-            prompt: `Book cover illustration for children's story "${activeForm.title}". ${currentMeta.characterAppearance}. Joyful, inviting composition.`,
-            aspectRatio: "16:9",
-            referenceImageBase64: characterSheetBase64 || undefined,
-            referenceMimeType: characterSheetBase64 ? characterSheetMime : undefined,
-            artStyle: activeForm.artStyle,
-          },
-          2
-        );
-        coverUrl = coverRes.dataUrl;
       }
 
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
@@ -398,10 +482,16 @@ export function CreateStoryTab({
             });
             if (ttsRes.ok) {
               const ttsData = await ttsRes.json();
-              scenes[i] = { ...scenes[i], audioUrl: ttsData.dataUrl };
+              if (ttsData?.dataUrl) {
+                scenes[i] = { ...scenes[i], audioUrl: ttsData.dataUrl };
+              }
+            } else if (ttsRes.status === 403 || ttsRes.status === 429) {
+              // Stop calling TTS repeatedly when quota/billing is unavailable; browser SpeechSynthesis handles id-ID
+              break;
             }
           } catch {
             // Player smoothly falls back to Indonesian Web SpeechSynthesis if TTS unavailable
+            break;
           }
         }
       }
@@ -437,19 +527,40 @@ export function CreateStoryTab({
       setCheckpoint(null);
       setStage(6);
       setPercent(100);
-      setStatusMessage("Dongeng animasi siap diputar dan disimpan sebagai video MP4!");
+      setStatusMessage(
+        activeImageSource === "builtin"
+          ? "Cerita AI selesai disimpan dengan ilustrasi bawaan (gratis)!"
+          : "Dongeng animasi siap diputar dan disimpan sebagai video MP4!"
+      );
       setFinishedStory(newStory);
       onStoryCreated(newStory);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Terjadi kesalahan saat membuat cerita.";
       setErrorBanner(msg);
-      updateProgress(stage || 1, percent || 10, "Proses terhenti — kemajuan disimpan.", msg);
+      updateProgress(currentStage || 1, currentPercent || 10, "Proses terhenti — kemajuan disimpan.", msg);
     } finally {
       setIsGenerating(false);
     }
   };
 
   if (isGenerating || (checkpoint && errorBanner && !finishedStory)) {
+    const hasScriptReady = Boolean(checkpoint?.storyMeta && checkpoint.scenes.length > 0);
+    const displayStage = stage || checkpoint?.stage || 0;
+    const displayPercent = percent || checkpoint?.percent || 0;
+    const shouldShowServerForm =
+      !getApiBase() || isConnectionError(errorBanner) || showServerConfig;
+    const stageList =
+      imageSource === "builtin"
+        ? [
+            { num: 1, title: "AI menulis cerita anak" },
+            { num: 2, title: "Memecah cerita menjadi adegan" },
+            { num: 3, title: "Menyiapkan acuan ilustrasi bawaan (gratis)" },
+            { num: 4, title: "Memasang ilustrasi bawaan & sampul" },
+            { num: 5, title: "Membuat suara narator & subtitle" },
+            { num: 6, title: "Menyimpan paket animasi & folder cerita" },
+          ]
+        : PIPELINE_STAGES;
+
     return (
       <div className="mx-auto max-w-2xl space-y-5">
         <div className="rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10">
@@ -469,14 +580,14 @@ export function CreateStoryTab({
               <p className="truncate text-[14px] text-[#6E5D4E]">{form.title || checkpoint?.form.title}</p>
             </div>
             <span className="font-display text-[22px] font-bold text-[#6C4CF1] tabular-nums">
-              {percent}%
+              {displayPercent}%
             </span>
           </div>
 
           <div className="mt-5 h-3.5 w-full overflow-hidden rounded-full bg-[#FFF1B8]">
             <div
               className="h-full rounded-full bg-gradient-to-r from-[#6C4CF1] to-[#2FA8FF] transition-all duration-300"
-              style={{ width: `${Math.max(4, percent)}%` }}
+              style={{ width: `${Math.max(4, displayPercent)}%` }}
             />
           </div>
 
@@ -491,33 +602,67 @@ export function CreateStoryTab({
                   <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
                 )}
                 <div className="space-y-1">
-                  <p className="font-bold">Belum berhasil melanjutkan</p>
-                  <p>{errorBanner}</p>
+                  <p className="font-bold">
+                    {hasScriptReady && isBillingOrQuotaError(errorBanner)
+                      ? "Naskah cerita sudah selesai dibuat AI!"
+                      : "Belum berhasil melanjutkan"}
+                  </p>
+                  <p>
+                    {hasScriptReady && isBillingOrQuotaError(errorBanner)
+                      ? "Gambar AI memerlukan API berbayar. Kamu bisa langsung menyelesaikan cerita ini dengan ilustrasi bawaan (gratis)."
+                      : errorBanner}
+                  </p>
                 </div>
               </div>
 
+              {hasScriptReady && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSelectImageSource("builtin");
+                    void handleFinishWithBuiltInArt(checkpoint);
+                  }}
+                  className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[15px] font-bold text-white shadow-sm hover:bg-[#5436D6]"
+                >
+                  <Sparkles className="h-5 w-5" />
+                  <span>Selesaikan dengan Ilustrasi Bawaan (Gratis)</span>
+                </button>
+              )}
+
               {(isNativeAndroid() || !getApiBase()) && (
-                <div className="space-y-2 border-t border-amber-200/80 pt-3">
-                  <label className="block text-[13px] font-bold text-[#33261A]">
-                    Hubungkan ke URL Server Publik (hasil Publish)
-                  </label>
-                  <input
-                    type="url"
-                    value={serverUrlInput}
-                    onChange={(e) => setServerUrlInput(e.target.value)}
-                    placeholder="https://nama-aplikasi.run.app"
-                    className="h-[46px] w-full rounded-[12px] border border-amber-300 bg-white px-3 text-[14px] text-[#33261A] outline-none focus:border-[#6C4CF1]"
-                  />
-                  <button
-                    type="button"
-                    disabled={checkingServer}
-                    onClick={handleSaveAndTestServer}
-                    className="flex min-h-[46px] w-full items-center justify-center rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white disabled:opacity-60"
-                  >
-                    {checkingServer ? "Memeriksa..." : "Simpan & Tes Koneksi Server"}
-                  </button>
-                  {serverStatusMsg && (
-                    <p className="text-[13px] font-semibold text-[#33261A]">{serverStatusMsg}</p>
+                <div className="border-t border-amber-200/80 pt-2.5">
+                  {!shouldShowServerForm ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowServerConfig(true)}
+                      className="text-[13px] font-bold text-[#6C4CF1] underline underline-offset-2"
+                    >
+                      Ubah URL Server ({getApiBase().replace(/^https?:\/\//, "")})
+                    </button>
+                  ) : (
+                    <div className="space-y-2">
+                      <label className="block text-[13px] font-bold text-[#33261A]">
+                        Hubungkan ke URL Server Publik (hasil Publish)
+                      </label>
+                      <input
+                        type="url"
+                        value={serverUrlInput}
+                        onChange={(e) => setServerUrlInput(e.target.value)}
+                        placeholder="https://dongeng-animasi-ai.ai.studio"
+                        className="h-[46px] w-full rounded-[12px] border border-amber-300 bg-white px-3 text-[14px] text-[#33261A] outline-none focus:border-[#6C4CF1]"
+                      />
+                      <button
+                        type="button"
+                        disabled={checkingServer}
+                        onClick={handleSaveAndTestServer}
+                        className="flex min-h-[46px] w-full items-center justify-center rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white disabled:opacity-60"
+                      >
+                        {checkingServer ? "Memeriksa..." : "Simpan & Tes Koneksi Server"}
+                      </button>
+                      {serverStatusMsg && (
+                        <p className="text-[13px] font-semibold text-[#33261A]">{serverStatusMsg}</p>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -525,9 +670,12 @@ export function CreateStoryTab({
           )}
 
           <div className="mt-5 space-y-2.5">
-            {PIPELINE_STAGES.map((st) => {
-              const done = stage > st.num || percent === 100;
-              const active = stage === st.num && !done && isGenerating;
+            {stageList.map((st) => {
+              const done =
+                displayPercent === 100 ||
+                displayStage > st.num ||
+                (hasScriptReady && st.num <= 2);
+              const active = displayStage === st.num && !done && isGenerating;
               return (
                 <div
                   key={st.num}
@@ -563,23 +711,18 @@ export function CreateStoryTab({
               </button>
             ) : (
               <>
-                {checkpoint?.storyMeta && checkpoint.scenes.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleFinishWithBuiltInArt}
-                    className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[15px] font-bold text-white hover:bg-[#5436D6]"
-                  >
-                    <Sparkles className="h-5 w-5" />
-                    <span>Lanjutkan dengan Ilustrasi Bawaan (Gratis)</span>
-                  </button>
-                )}
                 <button
                   type="button"
-                  onClick={() => runPipeline(checkpoint)}
+                  onClick={() =>
+                    runPipeline(
+                      checkpoint,
+                      hasScriptReady && isBillingOrQuotaError(errorBanner) ? "builtin" : undefined
+                    )
+                  }
                   className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
                 >
                   <RefreshCw className="h-5 w-5" />
-                  <span>Lanjutkan</span>
+                  <span>Coba Lagi</span>
                 </button>
                 <button
                   type="button"
@@ -604,6 +747,7 @@ export function CreateStoryTab({
   }
 
   if (finishedStory) {
+    const usedBuiltInArt = finishedStory.characterSheetUrl === APP_ICON_URL;
     return (
       <div className="mx-auto max-w-2xl rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10 text-center space-y-5">
         <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
@@ -615,7 +759,11 @@ export function CreateStoryTab({
           />
         </div>
         <div>
-          <p className="text-[13px] font-bold text-[#6C4CF1]">Selesai Dibuat &amp; Tersimpan Lokal</p>
+          <p className="text-[13px] font-bold text-[#6C4CF1]">
+            {usedBuiltInArt
+              ? "Naskah AI · Ilustrasi Bawaan (Gratis)"
+              : "Selesai Dibuat & Tersimpan Lokal"}
+          </p>
           <h2 className="mt-1 font-display text-[26px] font-bold text-[#33261A]">
             {finishedStory.title}
           </h2>
@@ -678,17 +826,33 @@ export function CreateStoryTab({
       {checkpoint && (
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-[#FFF1B8] p-4 border border-[#FFC93D]">
           <div className="min-w-0">
-            <p className="text-[14px] font-bold text-[#33261A]">Ada cerita yang belum selesai</p>
+            <p className="text-[14px] font-bold text-[#33261A]">
+              {checkpoint.storyMeta && checkpoint.scenes.length > 0
+                ? "Naskah cerita sudah selesai dibuat AI"
+                : "Ada cerita yang belum selesai"}
+            </p>
             <p className="truncate text-[13px] text-[#5C4B3B]">{checkpoint.form.title}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => runPipeline(checkpoint)}
-            className="flex min-h-[48px] items-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white"
-          >
-            <RefreshCw className="h-4 w-4" />
-            <span>Lanjutkan</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {checkpoint.storyMeta && checkpoint.scenes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleFinishWithBuiltInArt(checkpoint)}
+                className="flex min-h-[48px] items-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>Selesaikan Gratis</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => runPipeline(checkpoint)}
+              className="flex min-h-[48px] items-center gap-2 rounded-[14px] bg-white px-4 text-[14px] font-bold text-[#33261A] border border-[#33261A]/15"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Lanjutkan</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -779,6 +943,39 @@ export function CreateStoryTab({
           <p className="mt-2 text-[13px] text-[#6E5D4E]">
             {ART_STYLES.find((s) => s.id === form.artStyle)?.desc}
           </p>
+
+          <div className="mt-4 border-t border-[#33261A]/10 pt-3">
+            <p className="mb-2 text-[14px] font-bold text-[#33261A]">Sumber gambar</p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleSelectImageSource("builtin")}
+                className={`flex min-h-[50px] items-center justify-center rounded-[14px] px-3 text-center text-[13px] font-bold transition ${
+                  imageSource === "builtin"
+                    ? "bg-[#6C4CF1] text-white shadow-xs"
+                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                }`}
+              >
+                Ilustrasi Bawaan (Gratis)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectImageSource("ai")}
+                className={`flex min-h-[50px] items-center justify-center rounded-[14px] px-3 text-center text-[13px] font-bold transition ${
+                  imageSource === "ai"
+                    ? "bg-[#6C4CF1] text-white shadow-xs"
+                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                }`}
+              >
+                Gambar AI (Butuh Billing)
+              </button>
+            </div>
+            <p className="mt-1.5 text-[12px] text-[#6E5D4E]">
+              {imageSource === "builtin"
+                ? "Naskah cerita tetap dibuat AI. Gambar memakai ilustrasi bawaan aplikasi agar gratis."
+                : "Membuat gambar baru sesuai karakter. Perlu kunci Gemini berbayar (Billing aktif) di server."}
+            </p>
+          </div>
         </div>
 
         {/* Langkah 4 */}
@@ -806,10 +1003,15 @@ export function CreateStoryTab({
 
           <div className="mt-4 rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
             {plan.sceneCount} adegan, sekitar {formatIndonesianNumber(plan.wordCount)} kata,{" "}
-            {plan.aiImagesCount} gambar dibuat AI, video sekitar {plan.estimatedSizeMb} MB
+            {imageSource === "builtin"
+              ? "ilustrasi bawaan (gratis)"
+              : `${plan.aiImagesCount} gambar dibuat AI`}
+            , video sekitar {plan.estimatedSizeMb} MB
           </div>
           <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
-            Hitungan otomatis: 1 adegan berdurasi {plan.sceneDurationSec} detik · Termasuk 1 gambar acuan karakter &amp; 1 sampul.
+            {imageSource === "builtin"
+              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Naskah & adegan dibuat AI dengan ilustrasi bawaan aplikasi.`
+              : `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Termasuk 1 gambar acuan karakter & 1 sampul.`}
           </p>
         </div>
 
