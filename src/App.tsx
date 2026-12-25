@@ -298,7 +298,7 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === "buat" && (
+        <div className={activeTab === "buat" ? "" : "hidden"}>
           <CreateStoryTab
             initialDraft={draftForCreate}
             folderSettings={folderSettings}
@@ -308,7 +308,7 @@ export default function App() {
             onPlayStory={(story) => setPlayingStory(story)}
             onSaveStory={(story) => setShareModal({ story, mode: "export" })}
           />
-        )}
+        </div>
 
         {activeTab === "perpustakaan" && (
           <LibraryTab

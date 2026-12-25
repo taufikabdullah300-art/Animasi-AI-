@@ -190,3 +190,39 @@ export function getCheckpoint(): GenerationCheckpoint | null {
     return null;
   }
 }
+
+export async function saveCheckpointFull(checkpoint: GenerationCheckpoint | null): Promise<void> {
+  saveCheckpoint(checkpoint);
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, "readwrite");
+      const store = tx.objectStore(HANDLE_STORE);
+      if (checkpoint) {
+        store.put(checkpoint, "active_checkpoint");
+      } else {
+        store.delete("active_checkpoint");
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Non-fatal: lightweight localStorage copy is still saved
+  }
+}
+
+export async function getCheckpointFull(): Promise<GenerationCheckpoint | null> {
+  try {
+    const db = await openDb();
+    const idbCp = await new Promise<GenerationCheckpoint | null>((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, "readonly");
+      const req = tx.objectStore(HANDLE_STORE).get("active_checkpoint");
+      req.onsuccess = () => resolve((req.result as GenerationCheckpoint) || null);
+      req.onerror = () => reject(req.error);
+    });
+    if (idbCp) return idbCp;
+  } catch {
+    // fall back to localStorage
+  }
+  return getCheckpoint();
+}

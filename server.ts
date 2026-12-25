@@ -629,28 +629,56 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       `9. Draw 50 to 110 clean, well-layered SVG shapes (back-to-front painter's order: sky/wall → lights → far background → furniture/trees → ground/floor → character shadow → back limbs/hair → torso/outfit → head/face/ears/front hair → front arms & props → sparkles/accents).`,
     ].join("\n");
 
-    const attempts: Array<{ model: string; thinkingLevel?: "medium" | "low" | "minimal"; waitMs: number }> = [
-      { model: "gemini-helium", thinkingLevel: "medium", waitMs: 0 },
-      { model: "gemini-helium", thinkingLevel: "low", waitMs: 900 },
-      { model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", waitMs: 1100 },
+    const attempts: Array<{
+      model: string;
+      thinkingLevel?: "medium" | "low" | "minimal";
+      waitMs: number;
+      timeoutMs: number;
+    }> = [
+      { model: "gemini-helium", thinkingLevel: "low", waitMs: 0, timeoutMs: 24000 },
+      { model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", waitMs: 400, timeoutMs: 18000 },
     ];
 
+    const callWithTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+
+    const routeStartedAt = Date.now();
+    const totalBudgetMs = 42000;
     let validSvg: string | null = null;
     let lastErr: unknown = null;
     for (let i = 0; i < attempts.length; i++) {
       const cfg = attempts[i];
+      const remainingMs = totalBudgetMs - (Date.now() - routeStartedAt);
+      if (remainingMs < 4000) break;
       if (cfg.waitMs > 0) {
-        await new Promise((r) => setTimeout(r, cfg.waitMs));
+        await new Promise((r) => setTimeout(r, Math.min(cfg.waitMs, remainingMs - 3000)));
       }
+      const attemptTimeout = Math.max(4000, Math.min(cfg.timeoutMs, totalBudgetMs - (Date.now() - routeStartedAt)));
       try {
-        const interaction = await ai.interactions.create({
-          model: cfg.model,
-          input: promptText,
-          system_instruction:
-            "You are a senior 2D children's book & animation vector illustrator. Always return ONLY complete, valid, adorable <svg>...</svg> artwork featuring a large, smooth, appealing cartoon character clearly performing the scene action in a rich layered background. Zero text labels, zero stick figures, zero external links.",
-          generation_config: cfg.thinkingLevel ? { thinking_level: cfg.thinkingLevel } : undefined,
-          store: false,
-        });
+        const interaction = await callWithTimeout(
+          ai.interactions.create({
+            model: cfg.model,
+            input: promptText,
+            system_instruction:
+              "You are a senior 2D children's book & animation vector illustrator. Always return ONLY complete, valid, adorable <svg>...</svg> artwork featuring a large, smooth, appealing cartoon character clearly performing the scene action in a rich layered background. Zero text labels, zero stick figures, zero external links.",
+            generation_config: cfg.thinkingLevel ? { thinking_level: cfg.thinkingLevel } : undefined,
+            store: false,
+          }),
+          attemptTimeout,
+          cfg.model
+        );
         if (!interaction?.output_text) {
           throw new Error("AI tidak mengembalikan ilustrasi SVG.");
         }

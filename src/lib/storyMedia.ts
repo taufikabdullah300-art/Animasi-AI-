@@ -233,7 +233,7 @@ export async function fetchSceneSvgAsImage(
   apiBase: string,
   payload: SceneSvgRequest,
   targetAspect: ExportAspect,
-  maxRetry = 3,
+  maxRetry = 1,
   signal?: AbortSignal
 ): Promise<{ dataUrl: string; usedFallback: boolean; fatalAuthError: boolean }> {
   const { width, height } = getAspectDimensions(targetAspect);
@@ -262,7 +262,7 @@ export async function fetchSceneSvgAsImage(
             aspectRatio: targetAspect,
           }),
         },
-        65000,
+        50000,
         signal
       );
 
@@ -468,6 +468,7 @@ export async function generateScenesSvgParallel(options: {
   signal?: AbortSignal;
   shouldCancel?: () => boolean;
   onProgress?: (completed: number, total: number, currentSceneNum: number) => void;
+  onSceneUpdate?: (updatedScenes: SceneItem[]) => void;
 }): Promise<{
   scenes: SceneItem[];
   generatedCount: number;
@@ -487,6 +488,7 @@ export async function generateScenesSvgParallel(options: {
     signal,
     shouldCancel,
     onProgress,
+    onSceneUpdate,
   } = options;
 
   const nextScenes = [...scenes];
@@ -537,7 +539,7 @@ export async function generateScenesSvgParallel(options: {
           effectType: sc.effectType,
         },
         targetAspect,
-        3,
+        1,
         signal
       );
 
@@ -558,6 +560,7 @@ export async function generateScenesSvgParallel(options: {
       if (res.fatalAuthError) fatalAuthError = true;
 
       completed++;
+      onSceneUpdate?.([...nextScenes]);
       onProgress?.(completed, todoIndices.length, sc.sceneNumber);
     }
   };
@@ -606,7 +609,7 @@ export async function generateScenesSvgParallel(options: {
           effectType: sc.effectType,
         },
         targetAspect,
-        2,
+        1,
         signal
       );
 
@@ -620,6 +623,7 @@ export async function generateScenesSvgParallel(options: {
         };
         generatedCount++;
         fallbackCount = Math.max(0, fallbackCount - 1);
+        onSceneUpdate?.([...nextScenes]);
       } else {
         nextScenes[idx] = {
           ...nextScenes[idx],

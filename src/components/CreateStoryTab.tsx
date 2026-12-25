@@ -34,7 +34,12 @@ import {
   getResolutionLabel,
 } from "../lib/constants";
 import { sanitizeFolderName, saveStoryPartsToMasterFolder } from "../lib/exporter";
-import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
+import {
+  getCheckpoint,
+  getCheckpointFull,
+  saveCheckpointFull,
+  saveStory,
+} from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
 import {
   SERVER_URL_KEY,
@@ -228,7 +233,7 @@ export function CreateStoryTab({
     };
 
     await saveStory(newStory);
-    saveCheckpoint(null);
+    await saveCheckpointFull(null);
     setCheckpoint(null);
     setErrorBanner("");
     setStage(6);
@@ -237,6 +242,12 @@ export function CreateStoryTab({
     setFinishedStory(newStory);
     onStoryCreated(newStory);
   };
+
+  useEffect(() => {
+    void getCheckpointFull().then((full) => {
+      if (full) setCheckpoint(full);
+    });
+  }, []);
 
   useEffect(() => {
     if (initialDraft) {
@@ -360,8 +371,21 @@ export function CreateStoryTab({
         updatedAt: new Date().toISOString(),
       };
       setCheckpoint(cp);
-      saveCheckpoint(cp);
+      void saveCheckpointFull(cp);
     };
+
+    // Keep Android screen awake during long Stage 4 cartoon drawing so WebView doesn't suspend/reset
+    let wakeLock: { release?: () => Promise<void> } | null = null;
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: { request: (type: "screen") => Promise<{ release?: () => Promise<void> }> };
+      };
+      if (nav.wakeLock?.request) {
+        wakeLock = await nav.wakeLock.request("screen");
+      }
+    } catch {
+      // Ignore if Wake Lock unsupported or blocked
+    }
 
     try {
       // STAGE 1 & 2: AI writes story + splits into scenes following exact formula
@@ -436,6 +460,16 @@ export function CreateStoryTab({
           targetAspect: activeAspect,
           concurrency: 1,
           shouldCancel: () => cancelRef.current,
+          onSceneUpdate: (updated) => {
+            scenes = updated;
+            const doneCount = updated.filter((s) => Boolean(s.imageUrl)).length;
+            const pct = 32 + Math.round((doneCount / Math.max(1, totalScenes)) * 44);
+            updateProgress(
+              4,
+              pct,
+              `AI menggambar kartun adegan ${Math.min(totalScenes, doneCount + 1)}/${totalScenes} (${doneCount}/${totalScenes} selesai)...`
+            );
+          },
           onProgress: (done, total, scNum) => {
             const pct = 32 + Math.round((done / Math.max(1, total)) * 44);
             updateProgress(
@@ -588,7 +622,7 @@ export function CreateStoryTab({
       } catch {
         // Non-fatal: story is already safely stored inside IndexedDB
       }
-      saveCheckpoint(null);
+      await saveCheckpointFull(null);
       setCheckpoint(null);
       setStage(6);
       setPercent(100);
@@ -608,6 +642,11 @@ export function CreateStoryTab({
       setErrorBanner(msg);
       updateProgress(currentStage || 1, currentPercent || 10, "Proses terhenti — kemajuan disimpan.", msg);
     } finally {
+      try {
+        await wakeLock?.release?.();
+      } catch {
+        // ignore
+      }
       setIsGenerating(false);
     }
   };
@@ -817,7 +856,7 @@ export function CreateStoryTab({
                 <button
                   type="button"
                   onClick={() => {
-                    saveCheckpoint(null);
+                    void saveCheckpointFull(null);
                     setCheckpoint(null);
                     setErrorBanner("");
                     setStage(0);
@@ -1022,6 +1061,17 @@ export function CreateStoryTab({
             >
               <RefreshCw className="h-4 w-4" />
               <span>Lanjutkan</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void saveCheckpointFull(null);
+                setCheckpoint(null);
+                setErrorBanner("");
+              }}
+              className="flex min-h-[48px] items-center gap-2 rounded-[14px] px-3 text-[13px] font-bold text-red-700 hover:bg-red-50"
+            >
+              <span>Hapus Draf</span>
             </button>
           </div>
         </div>
