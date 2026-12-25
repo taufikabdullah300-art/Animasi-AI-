@@ -647,7 +647,7 @@ async function renderLullabyAudioBuffer(
             src.playbackRate.value = Math.min(1.3, neededRate);
           }
           const ng = offline.createGain();
-          ng.gain.value = 1.0;
+          ng.gain.value = 1.15;
           src.connect(ng);
           ng.connect(offline.destination);
           src.start(cursor);

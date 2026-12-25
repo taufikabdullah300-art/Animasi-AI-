@@ -1,5 +1,9 @@
 import { ArtStyle, ExportAspect, SceneItem, StoryItem } from "../types";
-import { isNativeAndroid } from "./nativeBridge";
+import {
+  isNativeAndroid,
+  nativeCanSynthesizeTts,
+  nativeSynthesizeTtsWav,
+} from "./nativeBridge";
 
 export const SERVER_URL_KEY = "dongeng_ai_server_url_v1";
 export const DEFAULT_PUBLISHED_URL = "https://dongeng-animasi-ai.ai.studio";
@@ -404,6 +408,8 @@ export async function fillMissingStoryNarration(
 
   const nextScenes = [...story.scenes];
   let filledCount = 0;
+  const canNative = nativeCanSynthesizeTts();
+  let useNativeOnly = !navigator.onLine && canNative;
   let consecutiveFailures = 0;
   let fatalAuthError = false;
 
@@ -413,34 +419,59 @@ export async function fillMissingStoryNarration(
     const pct = Math.round(((k + 1) / missingIndices.length) * 100);
     onProgress?.(
       Math.max(5, Math.min(98, pct)),
-      `Suara narator adegan ${i + 1}/${story.scenes.length}...`
+      useNativeOnly
+        ? `Merekam suara narator perangkat adegan ${i + 1}/${story.scenes.length}...`
+        : `Suara narator adegan ${i + 1}/${story.scenes.length}...`
     );
 
-    if (k > 0 && gapMs > 0) {
+    if (k > 0 && gapMs > 0 && !useNativeOnly) {
       await delay(gapMs, signal);
       if (shouldCancel?.() || signal?.aborted) break;
     }
 
-    const res = await fetchTtsWithRetry(
-      apiBase,
-      nextScenes[i].narration,
-      maxRetry,
-      timeoutMs,
-      signal
-    );
-    if (res.dataUrl) {
-      nextScenes[i] = { ...nextScenes[i], audioUrl: res.dataUrl };
-      filledCount++;
-      consecutiveFailures = 0;
-    } else if (res.fatalAuthError) {
-      fatalAuthError = true;
-      break;
-    } else {
-      consecutiveFailures++;
-      // Bail out fast if server TTS is unreachable or timing out so saving never hangs!
-      if (consecutiveFailures >= maxConsecutiveFailures) {
-        break;
+    let audioDataUrl: string | null = null;
+    if (!useNativeOnly && navigator.onLine) {
+      const res = await fetchTtsWithRetry(
+        apiBase,
+        nextScenes[i].narration,
+        maxRetry,
+        timeoutMs,
+        signal
+      );
+      if (res.dataUrl) {
+        audioDataUrl = res.dataUrl;
+        consecutiveFailures = 0;
+      } else if (res.fatalAuthError) {
+        fatalAuthError = true;
+        if (canNative) {
+          useNativeOnly = true;
+        } else {
+          break;
+        }
+      } else {
+        consecutiveFailures++;
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+          if (canNative) {
+            useNativeOnly = true;
+          } else {
+            break;
+          }
+        }
       }
+    }
+
+    // Automatic offline Android Indonesian voice fallback whenever Gemini TTS is unavailable/full
+    if (!audioDataUrl && canNative && !shouldCancel?.() && !signal?.aborted) {
+      onProgress?.(
+        Math.max(5, Math.min(98, pct)),
+        `Merekam suara narator Bahasa Indonesia adegan ${i + 1}/${story.scenes.length}...`
+      );
+      audioDataUrl = await nativeSynthesizeTtsWav(nextScenes[i].narration, 15000);
+    }
+
+    if (audioDataUrl) {
+      nextScenes[i] = { ...nextScenes[i], audioUrl: audioDataUrl };
+      filledCount++;
     }
   }
 

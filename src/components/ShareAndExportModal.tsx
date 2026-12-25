@@ -26,7 +26,12 @@ import {
   getPlatformPreset,
   getResolutionLabel,
 } from "../lib/constants";
-import { isNativeAndroid, nativeSaveFile, nativeShareContent } from "../lib/nativeBridge";
+import {
+  isNativeAndroid,
+  nativeCanSynthesizeTts,
+  nativeSaveFile,
+  nativeShareContent,
+} from "../lib/nativeBridge";
 import { saveStory } from "../lib/storage";
 import {
   fillMissingStoryNarration,
@@ -112,9 +117,9 @@ export function ShareAndExportModal({
   }> => {
     let workingStory = activeStory;
 
-    // Fast optional fill for missing narration audio — strict timeout & skip button so saving NEVER hangs at 2%!
+    // Always fill missing narration audio (Gemini TTS when online, automatic offline Android Indonesian TTS fallback!)
     if (
-      navigator.onLine &&
+      (navigator.onLine || nativeCanSynthesizeTts()) &&
       workingStory.scenes.some((sc) => !sc.audioUrl && sc.narration?.trim())
     ) {
       const voiceAc = new AbortController();

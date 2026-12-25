@@ -33,6 +33,8 @@ export interface DongengNativeAPI {
   finishSaveFile?: (sessionId: string) => boolean;
   speakText?: (text: string) => void;
   stopSpeaking?: () => void;
+  canSynthesizeTts?: () => boolean;
+  synthesizeToWav?: (requestId: string, text: string) => void;
   showToast?: (message: string) => void;
 }
 
@@ -40,6 +42,7 @@ declare global {
   interface Window {
     DongengNative?: DongengNativeAPI;
     __onDongengFolderPicked?: (folderName: string, folderUri: string) => void;
+    __onDongengTtsSynth?: (requestId: string, dataUrl: string) => void;
   }
 }
 
@@ -214,4 +217,55 @@ export function nativeStopSpeak(): void {
   } catch {
     // ignore
   }
+}
+
+export function nativeCanSynthesizeTts(): boolean {
+  try {
+    return Boolean(
+      window.DongengNative?.synthesizeToWav &&
+        (window.DongengNative?.canSynthesizeTts ? window.DongengNative.canSynthesizeTts() : true)
+    );
+  } catch {
+    return false;
+  }
+}
+
+const pendingTtsCallbacks = new Map<string, (dataUrl: string | null) => void>();
+
+export function nativeSynthesizeTtsWav(text: string, timeoutMs = 15000): Promise<string | null> {
+  const cleanText = text?.trim();
+  if (!cleanText || !nativeCanSynthesizeTts() || !window.DongengNative?.synthesizeToWav) {
+    return Promise.resolve(null);
+  }
+
+  if (!window.__onDongengTtsSynth) {
+    window.__onDongengTtsSynth = (reqId: string, dataUrl: string) => {
+      const cb = pendingTtsCallbacks.get(reqId);
+      if (cb) {
+        pendingTtsCallbacks.delete(reqId);
+        cb(dataUrl && dataUrl.startsWith("data:audio/") ? dataUrl : null);
+      }
+    };
+  }
+
+  const reqId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<string | null>((resolve) => {
+    const timer = window.setTimeout(() => {
+      pendingTtsCallbacks.delete(reqId);
+      resolve(null);
+    }, timeoutMs);
+
+    pendingTtsCallbacks.set(reqId, (dataUrl) => {
+      clearTimeout(timer);
+      resolve(dataUrl);
+    });
+
+    try {
+      window.DongengNative!.synthesizeToWav!(reqId, cleanText);
+    } catch {
+      clearTimeout(timer);
+      pendingTtsCallbacks.delete(reqId);
+      resolve(null);
+    }
+  });
 }
