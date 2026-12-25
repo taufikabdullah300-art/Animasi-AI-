@@ -488,9 +488,9 @@ export function ShareAndExportModal({
 
         {mode === "share" ? (
           <div className="space-y-5">
-            {(needsStoryArtUpgrade || missingAudioCount > 0) && !isRendering && (
+            {(!activeStory.isSample || missingAudioCount > 0) && !isRendering && (
               <div className="space-y-2 rounded-[14px] bg-[#6C4CF1]/8 p-3.5 border border-[#6C4CF1]/20">
-                {needsStoryArtUpgrade && (
+                {needsStoryArtUpgrade ? (
                   <>
                     <p className="text-[13px] text-[#33261A]">
                       Cerita ini masih memakai gambar contoh Miko. Ganti agar semua adegan cocok dengan cerita <strong>{activeStory.mainCharacter}</strong>.
@@ -504,7 +504,16 @@ export function ShareAndExportModal({
                       <span>Ganti ke Ilustrasi AI Sesuai Cerita</span>
                     </button>
                   </>
-                )}
+                ) : !activeStory.isSample && activeStory.imageSourceMode === "story_svg" ? (
+                  <button
+                    type="button"
+                    onClick={handleUpgradeStoryArt}
+                    className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] border border-[#6C4CF1]/25 bg-white px-4 text-[13px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    <span>Gambar Ulang Ilustrasi Karakter AI</span>
+                  </button>
+                ) : null}
                 {missingAudioCount > 0 && (
                   <p className="text-[12px] font-semibold text-[#5C4B3B]">
                     {missingAudioCount} adegan belum punya rekaman suara — otomatis dilengkapi saat menyimpan Video MP4.

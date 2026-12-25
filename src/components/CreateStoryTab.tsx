@@ -427,14 +427,14 @@ export function CreateStoryTab({
           artStyle: activeForm.artStyle,
           scenes,
           targetAspect: activeAspect,
-          concurrency: 2,
+          concurrency: 1,
           shouldCancel: () => cancelRef.current,
           onProgress: (done, total, scNum) => {
             const pct = 32 + Math.round((done / Math.max(1, total)) * 44);
             updateProgress(
               4,
               pct,
-              `AI menggambar adegan ${scNum}/${totalScenes} (${done}/${total} selesai, lebih cepat)...`
+              `AI menggambar karakter adegan ${scNum}/${totalScenes} (${done}/${total} selesai)...`
             );
           },
         });

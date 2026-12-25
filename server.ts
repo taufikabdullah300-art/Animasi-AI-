@@ -596,49 +596,50 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       `Visual style: ${styleNotes}`,
       `COMPOSITION RULES:`,
       `- Canvas MUST be viewBox="0 0 ${viewW} ${viewH}" (${ratio} aspect ratio).`,
-      `- Draw a FULL scenic background (gradient sky, sun or crescent moon, clouds/stars, distant mountains/hills, trees/bushes/village/jungle/room matching the story, foreground path/grass).`,
-      `- Draw the EXACT main character LARGE, cute, expressive, centered in the middle safe zone (y between 22% and 70% so subtitles never cover the character).`,
-      `- Show the character performing the EXACT action of this scene (for example: if the story is about a tiger walking, draw an orange striped tiger with cute ears, whiskers, tail, and legs in a walking pose on a jungle path; if a robot planting trees, draw a cute blue robot holding a sapling next to dirt/trees; if a boy sharing cake, draw the boy smiling offering a cake slice to a friend).`,
-      `- Change pose, camera framing, background elements, and lighting from scene to scene (morning → adventure → sunset/night if appropriate).`,
+      `- Draw a FULL scenic background (gradient sky, sun or crescent moon, clouds/stars, hills/trees/jungle/room matching the story, foreground path/grass).`,
+      `- Draw the EXACT main character LARGE, cute, expressive, centered in the middle safe zone (y between 22% and 72% so subtitles never cover the character).`,
+      `- Show the character performing the EXACT action of this scene (for example: if the story is about an orange cat inventor, draw a big cute orange striped cat with pointed ears, whiskers, scarf, and tiny tools/invention; if a tiger walking, draw a big cute orange striped tiger walking on a jungle path; if a robot planting trees, draw a cute blue robot holding a sapling; if a boy sharing cake, draw the smiling boy offering cake to a friend).`,
+      `- Vary pose, framing, background elements, and lighting from scene to scene (morning → adventure → sunset/night if appropriate).`,
       `- Use <defs> with <linearGradient> and <radialGradient> for depth and warmth.`,
       `- STRICTLY NO <text> elements, NO speech bubbles, NO watermarks, NO <script>, NO <image>, NO <foreignObject>, NO external URLs.`,
-      `- Aim for 45 to 110 clean SVG shapes/paths so it looks vivid and detailed.`,
+      `- Aim for 32 to 68 clean, expressive SVG shapes/paths so it looks vivid, charming, and renders fast.`,
     ].join("\n");
 
-    let interaction;
-    const models = ["gemini-helium", "gemini-3.5-flash-lite"];
+    const models = ["gemini-3.5-flash-lite", "gemini-helium"];
+    let validSvg: string | null = null;
     let lastErr: unknown = null;
     for (let mIdx = 0; mIdx < models.length; mIdx++) {
       try {
-        interaction = await ai.interactions.create({
+        const interaction = await ai.interactions.create({
           model: models[mIdx],
           input: promptText,
           system_instruction:
-            "You are a master children's book illustrator who draws charming, detailed, child-safe vector SVG illustrations. Always output ONLY valid standalone <svg>...</svg> markup with zero text labels and zero external links.",
+            "You are a master children's book illustrator who draws charming, detailed, child-safe vector SVG illustrations. Always output ONLY valid standalone <svg>...</svg> markup featuring a large, unmistakable main character, with zero text labels and zero external links.",
           store: false,
         });
+        if (!interaction?.output_text) {
+          throw new Error("AI tidak mengembalikan ilustrasi SVG.");
+        }
+        validSvg = sanitizeSvgMarkup(interaction.output_text, viewW, viewH);
         break;
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (
-          mIdx < models.length - 1 &&
-          (msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted"))
-        ) {
-          await new Promise((r) => setTimeout(r, 1100));
+        const isLast = mIdx >= models.length - 1;
+        if (!isLast && !msg.includes("api key") && !msg.includes("403")) {
+          await new Promise((r) => setTimeout(r, 800));
           continue;
         }
         throw err;
       }
     }
 
-    if (!interaction?.output_text) {
+    if (!validSvg) {
       throw lastErr || new Error("AI tidak mengembalikan ilustrasi SVG.");
     }
 
-    const svg = sanitizeSvgMarkup(interaction.output_text, viewW, viewH);
     res.json({
-      svg,
+      svg: validSvg,
       width: viewW,
       height: viewH,
     });

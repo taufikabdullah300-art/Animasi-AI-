@@ -251,7 +251,7 @@ export async function fetchSceneSvgAsImage(
             aspectRatio: targetAspect,
           }),
         },
-        14000,
+        35000,
         signal
       );
 
@@ -281,14 +281,14 @@ export async function fetchSceneSvgAsImage(
 
       const retryable = res.status === 429 || res.status >= 500;
       if (attempt < maxRetry && retryable) {
-        await delay(800 * (attempt + 1), signal);
+        await delay(1200 * (attempt + 1), signal);
         continue;
       }
       if (!retryable) break;
     } catch {
       if (signal?.aborted) break;
       if (attempt < maxRetry) {
-        await delay(700 * (attempt + 1), signal);
+        await delay(1000 * (attempt + 1), signal);
         continue;
       }
     }
@@ -471,7 +471,7 @@ export async function generateScenesSvgParallel(options: {
     artStyle,
     scenes,
     targetAspect,
-    concurrency = 2,
+    concurrency = 1,
     signal,
     shouldCancel,
     onProgress,
@@ -497,6 +497,10 @@ export async function generateScenesSvgParallel(options: {
       if (fatalAuthError || shouldCancel?.() || signal?.aborted) break;
       const idx = todoIndices[cursor++];
       const sc = nextScenes[idx];
+      if (completed > 0 && concurrency === 1) {
+        await delay(250, signal);
+        if (fatalAuthError || shouldCancel?.() || signal?.aborted) break;
+      }
       onProgress?.(completed, todoIndices.length, sc.sceneNumber);
 
       const res = await fetchSceneSvgAsImage(
@@ -514,7 +518,7 @@ export async function generateScenesSvgParallel(options: {
           effectType: sc.effectType,
         },
         targetAspect,
-        1,
+        2,
         signal
       );
 
@@ -565,23 +569,32 @@ export async function regenerateStorySvgIllustrations(
     artStyle: story.artStyle as ArtStyle,
     scenes: clearedScenes,
     targetAspect,
-    concurrency: 2,
+    concurrency: 1,
     signal,
     shouldCancel,
     onProgress: (done, total, scNum) => {
       const pct = Math.max(5, Math.min(98, Math.round(((done + 0.5) / Math.max(1, total)) * 100)));
-      onProgress?.(pct, `AI menggambar adegan ${scNum}/${story.scenes.length}...`);
+      onProgress?.(pct, `AI menggambar karakter adegan ${scNum}/${story.scenes.length}...`);
     },
   });
 
-  const nextCover = res.scenes[0]?.imageUrl || story.coverUrl;
+  // Never overwrite an existing real scene image with blank fallback sky if a single call failed
+  const mergedScenes = res.scenes.map((newSc, i) => {
+    const oldUrl = story.scenes[i]?.imageUrl;
+    if (!newSc.imageUrl && oldUrl) {
+      return { ...newSc, imageUrl: oldUrl };
+    }
+    return newSc;
+  });
+
+  const nextCover = mergedScenes[0]?.imageUrl || story.coverUrl;
   return {
     story: {
       ...story,
       coverUrl: nextCover,
       characterSheetUrl: nextCover,
       imageSourceMode: "story_svg",
-      scenes: res.scenes,
+      scenes: mergedScenes,
     },
     generatedCount: res.generatedCount,
     fallbackCount: res.fallbackCount,
