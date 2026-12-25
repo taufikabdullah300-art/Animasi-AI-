@@ -177,7 +177,7 @@ export function ShareAndExportModal({
     return video;
   };
 
-  const handleUpgradeStoryArt = async () => {
+  const handleUpgradeStoryArt = async (onlyMissing = false) => {
     if (!navigator.onLine) {
       setStatusNote("Sambungkan internet terlebih dahulu untuk membuat gambar AI sesuai cerita.");
       return;
@@ -185,7 +185,11 @@ export function ShareAndExportModal({
     setStatusNote("");
     setIsRendering(true);
     setRenderPercent(5);
-    setRenderLabel("Membuat ilustrasi AI sesuai tokoh & alur cerita...");
+    setRenderLabel(
+      onlyMissing
+        ? "Melengkapi adegan yang belum punya karakter AI..."
+        : "Membuat ilustrasi kartun AI sesuai tokoh & alur cerita..."
+    );
     const ac = new AbortController();
     abortRef.current = ac;
     try {
@@ -197,7 +201,9 @@ export function ShareAndExportModal({
           setRenderPercent(pct);
           setRenderLabel(lbl);
         },
-        () => ac.signal.aborted
+        () => ac.signal.aborted,
+        ac.signal,
+        onlyMissing
       );
       if (ac.signal.aborted) {
         setStatusNote("Pembaruan ilustrasi dibatalkan.");
@@ -497,7 +503,7 @@ export function ShareAndExportModal({
                     </p>
                     <button
                       type="button"
-                      onClick={handleUpgradeStoryArt}
+                      onClick={() => void handleUpgradeStoryArt(false)}
                       className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
                     >
                       <Sparkles className="h-4 w-4" />
@@ -505,14 +511,28 @@ export function ShareAndExportModal({
                     </button>
                   </>
                 ) : !activeStory.isSample && activeStory.imageSourceMode === "story_svg" ? (
-                  <button
-                    type="button"
-                    onClick={handleUpgradeStoryArt}
-                    className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] border border-[#6C4CF1]/25 bg-white px-4 text-[13px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
-                  >
-                    <Sparkles className="h-4 w-4" />
-                    <span>Gambar Ulang Ilustrasi Karakter AI</span>
-                  </button>
+                  <div className="space-y-2">
+                    {activeStory.scenes.some((sc) => Boolean(sc.usedFallback)) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUpgradeStoryArt(true)}
+                        className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[13px] font-bold text-white hover:bg-[#5436D6]"
+                      >
+                        <Sparkles className="h-4 w-4" />
+                        <span>
+                          Lengkapi {activeStory.scenes.filter((sc) => Boolean(sc.usedFallback)).length} Adegan yang Kosong
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleUpgradeStoryArt(false)}
+                      className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] border border-[#6C4CF1]/25 bg-white px-4 text-[13px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
+                    >
+                      <Sparkles className="h-4 w-4" />
+                      <span>Gambar Ulang Semua Kartun AI</span>
+                    </button>
+                  </div>
                 ) : null}
                 {missingAudioCount > 0 && (
                   <p className="text-[12px] font-semibold text-[#5C4B3B]">

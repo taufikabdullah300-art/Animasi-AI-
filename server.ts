@@ -503,6 +503,11 @@ app.post("/api/ai/image", async (req, res) => {
   }
 });
 
+function countSvgPrimitives(svg: string): number {
+  const matches = svg.match(/<(path|circle|ellipse|rect|polygon|polyline)\b/gi);
+  return matches ? matches.length : 0;
+}
+
 function sanitizeSvgMarkup(rawText: string, viewW: number, viewH: number): string {
   const cleaned = rawText
     .replace(/```svg/gi, "")
@@ -511,7 +516,7 @@ function sanitizeSvgMarkup(rawText: string, viewW: number, viewH: number): strin
     .trim();
   const match = cleaned.match(/<svg[\s\S]*?<\/svg>/i);
   if (!match) {
-    throw new Error("Respons ilustrasi SVG tidak valid.");
+    throw new Error("Respons ilustrasi SVG tidak valid atau terpotong.");
   }
   let svg = match[0];
 
@@ -531,7 +536,18 @@ function sanitizeSvgMarkup(rawText: string, viewW: number, viewH: number): strin
   svg = svg.replace(/javascript:/gi, "");
   svg = svg.replace(/https?:\/\/(?!www\.w3\.org\/2000\/svg)[^"'\s)]+/gi, "");
 
-  // Ensure proper xmlns and viewBox on root <svg>
+  // Repair bare '&' characters that break Android WebView XML/SVG Image loading
+  svg = svg.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;");
+  // Remove HTML comments that may contain stray '--'
+  svg = svg.replace(/<!--[\s\S]*?-->/g, "");
+
+  // Reject nearly-empty landscapes/backgrounds so the server retries automatically
+  const primitiveCount = countSvgPrimitives(svg);
+  if (primitiveCount < 18) {
+    throw new Error(`Ilustrasi SVG terlalu sederhana (${primitiveCount} bentuk), mencoba ulang.`);
+  }
+
+  // Ensure proper xmlns, viewBox, and rounded cartoon strokes on root <svg>
   svg = svg.replace(/<svg\b([^>]*)>/i, (_whole, attrs: string) => {
     let nextAttrs = attrs;
     if (!/\bxmlns\s*=/i.test(nextAttrs)) {
@@ -542,6 +558,7 @@ function sanitizeSvgMarkup(rawText: string, viewW: number, viewH: number): strin
     }
     nextAttrs = nextAttrs.replace(/\bwidth\s*=\s*["'][^"']*["']/gi, "");
     nextAttrs = nextAttrs.replace(/\bheight\s*=\s*["'][^"']*["']/gi, "");
+    nextAttrs = nextAttrs.replace(/\bpreserveAspectRatio\s*=\s*["'][^"']*["']/gi, "");
     return `<svg${nextAttrs} width="${viewW}" height="${viewH}" preserveAspectRatio="xMidYMid slice">`;
   });
 
@@ -578,43 +595,60 @@ app.post("/api/ai/scene-svg", async (req, res) => {
 
     const styleNotes =
       artStyle === "Buku Cerita"
-        ? "warm classic illustrated watercolor children's picture book look, soft layered gradients, gentle rounded shapes, cozy earthy & golden tones"
+        ? "warm classic illustrated children's picture book look, soft layered linearGradient & radialGradient shading, gentle warm brown outlines (#4A3324, stroke-width 2.5-3.5, stroke-linecap round, stroke-linejoin round), cozy golden lighting"
         : artStyle === "3D Lucu"
-        ? "cute stylized 3D animated children's film look using rich radial gradients, glossy specular highlights, soft drop shadows, rounded friendly proportions"
-        : "vibrant clean 2D cartoon children's storybook look, crisp dark outlines (stroke #2B1F16 stroke-width 3-5), cheerful bright colors, expressive cute faces";
+        ? "cute polished stylized 3D animated children's movie look using smooth radialGradient spheres, glossy white specular highlights, soft colored shadows, rounded chubby friendly proportions, minimal soft outlines"
+        : "charming modern 2D children's cartoon look (like PBS Kids / Disney Junior / Studio Ghibli storybook flat vector), smooth rounded outlines (#2F2118, stroke-width 3-4, stroke-linecap round, stroke-linejoin round), bright cheerful cel shading";
+
+    const safeTop = Math.round(viewH * 0.22);
+    const safeMid = Math.round(viewH * 0.48);
+    const groundY = Math.round(viewH * 0.72);
+    const centerX = Math.round(viewW * 0.5);
 
     const promptText = [
-      `Create a rich, adorable, professional children's storybook SVG illustration matching this EXACT story scene.`,
-      `Output ONLY raw valid <svg viewBox="0 0 ${viewW} ${viewH}" xmlns="http://www.w3.org/2000/svg">...</svg> code. No markdown, no explanations.`,
+      `You are illustrating a beloved, adorable children's cartoon storybook frame as clean standalone SVG.`,
+      `Output ONLY raw valid <svg viewBox="0 0 ${viewW} ${viewH}" xmlns="http://www.w3.org/2000/svg">...</svg> XML. Zero markdown fences, zero explanations.`,
       `Story title: "${String(title ?? "").trim().slice(0, 140)}"`,
-      `Main character: "${String(mainCharacter ?? "").trim().slice(0, 120)}"`,
-      `Consistent character design: "${String(characterAppearance ?? mainCharacter ?? "").trim().slice(0, 260)}"`,
+      `Main character name & type: "${String(mainCharacter ?? "").trim().slice(0, 120)}"`,
+      `EXACT consistent character design (reuse colors, clothes, hair/fur, accessories in EVERY scene): "${String(characterAppearance ?? mainCharacter ?? "").trim().slice(0, 320)}"`,
       `Scene ${Number(sceneNumber) || 1} of ${Number(totalScenes) || 6} (${String(role ?? "").trim()})`,
-      `Scene action to depict CLEARLY: "${String(scenePrompt ?? "").trim().slice(0, 420)}"`,
-      `Narration context (Indonesian): "${String(narration ?? "").trim().slice(0, 300)}"`,
-      `Mood/effect hint: "${String(effectType ?? "none")}"`,
-      `Visual style: ${styleNotes}`,
-      `COMPOSITION RULES:`,
-      `- Canvas MUST be viewBox="0 0 ${viewW} ${viewH}" (${ratio} aspect ratio).`,
-      `- Draw a FULL scenic background (gradient sky, sun or crescent moon, clouds/stars, hills/trees/jungle/room matching the story, foreground path/grass).`,
-      `- Draw the EXACT main character LARGE, cute, expressive, centered in the middle safe zone (y between 22% and 72% so subtitles never cover the character).`,
-      `- Show the character performing the EXACT action of this scene (for example: if the story is about an orange cat inventor, draw a big cute orange striped cat with pointed ears, whiskers, scarf, and tiny tools/invention; if a tiger walking, draw a big cute orange striped tiger walking on a jungle path; if a robot planting trees, draw a cute blue robot holding a sapling; if a boy sharing cake, draw the smiling boy offering cake to a friend).`,
-      `- Vary pose, framing, background elements, and lighting from scene to scene (morning → adventure → sunset/night if appropriate).`,
-      `- Use <defs> with <linearGradient> and <radialGradient> for depth and warmth.`,
-      `- STRICTLY NO <text> elements, NO speech bubbles, NO watermarks, NO <script>, NO <image>, NO <foreignObject>, NO external URLs.`,
-      `- Aim for 45 to 110 clean, expressive SVG shapes/paths so the character and background look vivid, detailed, and charming.`,
+      `Scene action to depict clearly: "${String(scenePrompt ?? "").trim().slice(0, 460)}"`,
+      `Indonesian narration context: "${String(narration ?? "").trim().slice(0, 320)}"`,
+      `Mood hint: "${String(effectType ?? "none")}"`,
+      `Visual art style: ${styleNotes}`,
+      ``,
+      `CARTOON CHARACTER ANATOMY & QUALITY RULES (CRITICAL):`,
+      `1. Draw the MAIN CHARACTER large and unmistakable centered around x=${centerX}, head near y=${safeTop + Math.round((groundY - safeTop) * 0.34)}, torso near y=${safeMid}, feet/paws standing firmly on the floor/path at y=${groundY} with a soft translucent ground shadow <ellipse>.`,
+      `2. Use cute, appealing chibi/storybook proportions (big round head ~40% of total height, smooth rounded cheeks with soft pink blush ovals, expressive friendly eyes with dark iris + large white sparkle highlight + tiny secondary highlight, cute small nose and happy/curious curved smile mouth).`,
+      `3. Build body, hair, hijab/hat, ears, fur, sleeves, hands, trousers/skirt, and shoes using SMOOTH curved <path d="M... C... Q... Z"> Bezier curves and rounded <ellipse>/<circle> shapes with stroke-linecap="round" and stroke-linejoin="round".`,
+      `4. NEVER draw stick-figure arms or legs, NEVER draw blocky rectangular heads or upside-down shield beards/hair, NEVER leave arms/props floating disconnected from shoulders, NEVER hide the face.`,
+      `5. Draw the character actively performing THIS scene's action (walking, tinkering with tools, holding a glowing solar lamp, exploring jungle, talking with a friend, smiling warmly at sunset) and include clear story props (desk, lamp, toolbox, solar panel, trees, flowers, path, bed, books, etc.).`,
+      `6. Draw a FULL rich layered scene background: <defs> sky/wall <linearGradient>, glowing sun/moon/lamp <radialGradient>, clouds/stars/window/curtains, distant hills/furniture/shelves, textured midground grass/floorboards, and warm foreground framing details.`,
+      `7. Keep head & body comfortably inside x: ${Math.round(viewW * 0.14)}..${Math.round(viewW * 0.86)}, y: ${safeTop}..${Math.round(viewH * 0.80)} so top dialogue bubbles and bottom subtitles NEVER cover the character.`,
+      `8. STRICTLY NO <text>, NO speech bubbles, NO watermarks, NO <script>, NO <style>, NO <image>, NO <foreignObject>, NO external URLs, NO bare '&' characters.`,
+      `9. Draw 50 to 110 clean, well-layered SVG shapes (back-to-front painter's order: sky/wall → lights → far background → furniture/trees → ground/floor → character shadow → back limbs/hair → torso/outfit → head/face/ears/front hair → front arms & props → sparkles/accents).`,
     ].join("\n");
 
-    const models = ["gemini-helium", "gemini-3.5-flash-lite"];
+    const attempts: Array<{ model: string; thinkingLevel?: "medium" | "low" | "minimal"; waitMs: number }> = [
+      { model: "gemini-helium", thinkingLevel: "medium", waitMs: 0 },
+      { model: "gemini-helium", thinkingLevel: "low", waitMs: 900 },
+      { model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", waitMs: 1100 },
+    ];
+
     let validSvg: string | null = null;
     let lastErr: unknown = null;
-    for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    for (let i = 0; i < attempts.length; i++) {
+      const cfg = attempts[i];
+      if (cfg.waitMs > 0) {
+        await new Promise((r) => setTimeout(r, cfg.waitMs));
+      }
       try {
         const interaction = await ai.interactions.create({
-          model: models[mIdx],
+          model: cfg.model,
           input: promptText,
           system_instruction:
-            "You are a master children's book illustrator who draws charming, detailed, child-safe vector SVG illustrations. Always output ONLY valid standalone <svg>...</svg> markup featuring a large, unmistakable main character, with zero text labels and zero external links.",
+            "You are a senior 2D children's book & animation vector illustrator. Always return ONLY complete, valid, adorable <svg>...</svg> artwork featuring a large, smooth, appealing cartoon character clearly performing the scene action in a rich layered background. Zero text labels, zero stick figures, zero external links.",
+          generation_config: cfg.thinkingLevel ? { thinking_level: cfg.thinkingLevel } : undefined,
           store: false,
         });
         if (!interaction?.output_text) {
@@ -625,12 +659,9 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        const isLast = mIdx >= models.length - 1;
-        if (!isLast && !msg.includes("api key") && !msg.includes("403")) {
-          await new Promise((r) => setTimeout(r, 800));
-          continue;
+        if (msg.includes("api key") || msg.includes("api_key_invalid") || msg.includes("403")) {
+          throw err;
         }
-        throw err;
       }
     }
 
@@ -642,6 +673,7 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       svg: validSvg,
       width: viewW,
       height: viewH,
+      shapeCount: countSvgPrimitives(validSvg),
     });
   } catch (err) {
     const mapped = mapGeminiError(err, "ilustrasi cerita");

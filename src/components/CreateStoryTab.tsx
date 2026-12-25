@@ -41,6 +41,7 @@ import {
   fillMissingStoryNarration,
   generateScenesSvgParallel,
   getStoryApiBase,
+  regenerateStorySvgIllustrations,
 } from "../lib/storyMedia";
 
 const IMAGE_SOURCE_KEY = "dongeng_ai_image_source_v2";
@@ -251,7 +252,13 @@ export function CreateStoryTab({
     const others = RANDOM_STORY_IDEAS.filter((r) => r.title !== form.title);
     const pool = others.length ? others : RANDOM_STORY_IDEAS;
     const picked = pool[Math.floor(Math.random() * pool.length)];
-    setForm(picked);
+    const keepPlatform = form.targetPlatform || "wa_status";
+    const keepAspect = form.targetAspect || getPlatformPreset(keepPlatform).aspect;
+    setForm({
+      ...picked,
+      targetPlatform: keepPlatform,
+      targetAspect: keepAspect,
+    });
     setFormError("");
   };
 
@@ -434,7 +441,7 @@ export function CreateStoryTab({
             updateProgress(
               4,
               pct,
-              `AI menggambar karakter adegan ${scNum}/${totalScenes} (${done}/${total} selesai)...`
+              `AI menggambar kartun adegan ${scNum}/${totalScenes} (${done}/${total} selesai — agar rapi, mohon tunggu)...`
             );
           },
         });
@@ -835,6 +842,46 @@ export function CreateStoryTab({
       finishedStory.characterSheetUrl === APP_ICON_URL;
     const usedStorySvg = finishedStory.imageSourceMode === "story_svg";
     const narratedCount = finishedStory.scenes.filter((sc) => Boolean(sc.audioUrl)).length;
+    const missingArtCount = finishedStory.scenes.filter((sc) => Boolean(sc.usedFallback)).length;
+
+    const handleRetryMissingScenes = async () => {
+      if (!navigator.onLine) {
+        setErrorBanner("Sambungkan internet terlebih dahulu untuk menggambar ulang adegan yang kosong.");
+        return;
+      }
+      setIsGenerating(true);
+      setStage(4);
+      setPercent(10);
+      setStatusMessage(`Menggambar ulang ${missingArtCount} adegan yang belum ada karakternya...`);
+      cancelRef.current = false;
+      try {
+        const activeAspect =
+          finishedStory.targetAspect || getPlatformPreset(finishedStory.targetPlatform).aspect;
+        const fixed = await regenerateStorySvgIllustrations(
+          getApiBase(),
+          finishedStory,
+          activeAspect,
+          (pct, lbl) => {
+            setPercent(pct);
+            setStatusMessage(lbl);
+          },
+          () => cancelRef.current,
+          undefined,
+          true
+        );
+        await saveStory(fixed.story);
+        try {
+          await saveStoryPartsToMasterFolder(fixed.story);
+        } catch {
+          // non-fatal
+        }
+        setFinishedStory(fixed.story);
+        onStoryCreated(fixed.story);
+      } finally {
+        setIsGenerating(false);
+      }
+    };
+
     return (
       <div className="mx-auto max-w-2xl rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10 text-center space-y-5">
         <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
@@ -848,7 +895,7 @@ export function CreateStoryTab({
         <div>
           <p className="text-[13px] font-bold text-[#6C4CF1]">
             {usedStorySvg
-              ? "Ilustrasi AI Sesuai Cerita (Gratis)"
+              ? "Ilustrasi Kartun AI Sesuai Cerita (Gratis)"
               : usedBuiltInArt
               ? "Naskah AI · Gambar Contoh Miko"
               : "Selesai Dibuat & Tersimpan Lokal"}
@@ -866,6 +913,22 @@ export function CreateStoryTab({
             </span>
           </p>
         </div>
+
+        {missingArtCount > 0 && (
+          <div className="rounded-[14px] border border-amber-200 bg-amber-50 p-3.5 text-center space-y-2.5">
+            <p className="text-[13px] font-semibold text-amber-900">
+              {missingArtCount} adegan masih memakai latar sementara karena koneksi/kuota AI sempat sibuk.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleRetryMissingScenes()}
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Lengkapi {missingArtCount} Adegan yang Kosong</span>
+            </button>
+          </div>
+        )}
 
         <div className="grid gap-3 sm:grid-cols-2">
           <button

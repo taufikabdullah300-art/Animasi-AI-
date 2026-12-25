@@ -96,6 +96,17 @@ export async function rasterizeSvgToJpegDataUrl(
   width: number,
   height: number
 ): Promise<string> {
+  // Catch malformed XML before handing off to Image so Android WebView retries cleanly
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svg, "image/svg+xml");
+    if (doc.querySelector("parsererror")) {
+      throw new Error("Struktur SVG rusak.");
+    }
+  } catch (err) {
+    throw err instanceof Error ? err : new Error("Struktur SVG rusak.");
+  }
+
   const svgBase64 = utf8ToBase64(svg);
   const svgDataUrl = `data:image/svg+xml;base64,${svgBase64}`;
 
@@ -222,7 +233,7 @@ export async function fetchSceneSvgAsImage(
   apiBase: string,
   payload: SceneSvgRequest,
   targetAspect: ExportAspect,
-  maxRetry = 1,
+  maxRetry = 3,
   signal?: AbortSignal
 ): Promise<{ dataUrl: string; usedFallback: boolean; fatalAuthError: boolean }> {
   const { width, height } = getAspectDimensions(targetAspect);
@@ -251,7 +262,7 @@ export async function fetchSceneSvgAsImage(
             aspectRatio: targetAspect,
           }),
         },
-        45000,
+        65000,
         signal
       );
 
@@ -279,16 +290,16 @@ export async function fetchSceneSvgAsImage(
         }
       }
 
-      const retryable = res.status === 429 || res.status >= 500;
+      const retryable = res.status === 429 || res.status >= 500 || res.status === 502;
       if (attempt < maxRetry && retryable) {
-        await delay(1200 * (attempt + 1), signal);
+        await delay(1500 * (attempt + 1), signal);
         continue;
       }
       if (!retryable) break;
     } catch {
       if (signal?.aborted) break;
       if (attempt < maxRetry) {
-        await delay(1000 * (attempt + 1), signal);
+        await delay(1400 * (attempt + 1), signal);
         continue;
       }
     }
@@ -526,7 +537,7 @@ export async function generateScenesSvgParallel(options: {
           effectType: sc.effectType,
         },
         targetAspect,
-        2,
+        3,
         signal
       );
 
@@ -535,6 +546,7 @@ export async function generateScenesSvgParallel(options: {
         imageUrl: res.dataUrl,
         imageObjectPosition: "50% 45%",
         imageScale: 1.0,
+        usedFallback: res.usedFallback,
       };
 
       if (res.usedFallback) {
@@ -556,6 +568,77 @@ export async function generateScenesSvgParallel(options: {
   );
   await Promise.all(workers);
 
+  // Automatic second recovery pass for any scenes that fell back during pass 1
+  if (fallbackIndices.length > 0 && !fatalAuthError && !shouldCancel?.() && !signal?.aborted) {
+    const toRetry = [...fallbackIndices];
+    const stillFailed: number[] = [];
+    await delay(2500, signal);
+
+    for (let k = 0; k < toRetry.length; k++) {
+      if (fatalAuthError || shouldCancel?.() || signal?.aborted) {
+        stillFailed.push(...toRetry.slice(k));
+        break;
+      }
+      const idx = toRetry[k];
+      const sc = nextScenes[idx];
+      onProgress?.(todoIndices.length - (toRetry.length - k), todoIndices.length, sc.sceneNumber);
+
+      if (k > 0) {
+        await delay(900, signal);
+        if (fatalAuthError || shouldCancel?.() || signal?.aborted) {
+          stillFailed.push(...toRetry.slice(k));
+          break;
+        }
+      }
+
+      const retryRes = await fetchSceneSvgAsImage(
+        apiBase,
+        {
+          title,
+          mainCharacter,
+          characterAppearance: characterAppearance || mainCharacter,
+          scenePrompt: sc.imagePrompt,
+          narration: sc.narration,
+          role: sc.role,
+          sceneNumber: sc.sceneNumber,
+          totalScenes: nextScenes.length,
+          artStyle,
+          effectType: sc.effectType,
+        },
+        targetAspect,
+        2,
+        signal
+      );
+
+      if (!retryRes.usedFallback) {
+        nextScenes[idx] = {
+          ...sc,
+          imageUrl: retryRes.dataUrl,
+          imageObjectPosition: "50% 45%",
+          imageScale: 1.0,
+          usedFallback: false,
+        };
+        generatedCount++;
+        fallbackCount = Math.max(0, fallbackCount - 1);
+      } else {
+        nextScenes[idx] = {
+          ...nextScenes[idx],
+          usedFallback: true,
+        };
+        stillFailed.push(idx);
+        if (retryRes.fatalAuthError) fatalAuthError = true;
+      }
+    }
+
+    return {
+      scenes: nextScenes,
+      generatedCount,
+      fallbackCount: stillFailed.length,
+      fallbackIndices: stillFailed,
+      fatalAuthError,
+    };
+  }
+
   return { scenes: nextScenes, generatedCount, fallbackCount, fallbackIndices, fatalAuthError };
 }
 
@@ -565,37 +648,43 @@ export async function regenerateStorySvgIllustrations(
   targetAspect: ExportAspect,
   onProgress?: (percent: number, label: string) => void,
   shouldCancel?: () => boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onlyMissing = false
 ): Promise<{
   story: StoryItem;
   generatedCount: number;
   fallbackCount: number;
   fatalAuthError: boolean;
 }> {
-  const clearedScenes = story.scenes.map((sc) => ({ ...sc, imageUrl: "" }));
+  const preparedScenes = story.scenes.map((sc) => {
+    if (onlyMissing && sc.imageUrl && !sc.usedFallback) {
+      return sc;
+    }
+    return { ...sc, imageUrl: "" };
+  });
   const res = await generateScenesSvgParallel({
     apiBase,
     title: story.title,
     mainCharacter: story.mainCharacter,
     characterAppearance: story.characterAppearance || story.mainCharacter,
     artStyle: story.artStyle as ArtStyle,
-    scenes: clearedScenes,
+    scenes: preparedScenes,
     targetAspect,
     concurrency: 1,
     signal,
     shouldCancel,
     onProgress: (done, total, scNum) => {
       const pct = Math.max(5, Math.min(98, Math.round(((done + 0.5) / Math.max(1, total)) * 100)));
-      onProgress?.(pct, `AI menggambar karakter adegan ${scNum}/${story.scenes.length}...`);
+      onProgress?.(pct, `AI menggambar kartun adegan ${scNum}/${story.scenes.length}...`);
     },
   });
 
-  // Never overwrite an existing scene image if the redraw call fell back or was canceled
+  // Never overwrite an existing real scene image if the redraw call fell back or was canceled
   const fallbackSet = new Set(res.fallbackIndices);
   const mergedScenes = res.scenes.map((newSc, i) => {
-    const oldUrl = story.scenes[i]?.imageUrl;
-    if ((!newSc.imageUrl || fallbackSet.has(i)) && oldUrl) {
-      return { ...newSc, imageUrl: oldUrl };
+    const oldSc = story.scenes[i];
+    if ((!newSc.imageUrl || fallbackSet.has(i)) && oldSc?.imageUrl && !oldSc.usedFallback) {
+      return { ...newSc, imageUrl: oldSc.imageUrl, usedFallback: false };
     }
     return newSc;
   });

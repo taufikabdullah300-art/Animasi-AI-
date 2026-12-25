@@ -272,17 +272,49 @@ export function StoryPlayerModal({
       <div className="relative flex-1 overflow-hidden">
         {!isEnded && currentScene ? (
           <>
-            <img
-              key={currentScene.id}
-              src={currentScene.imageUrl || story.coverUrl}
-              alt={`Adegan ${currentScene.sceneNumber}`}
-              className={`h-full w-full object-cover ${isPlaying ? kenBurnsClass : ""}`}
-              style={{
-                objectPosition: currentScene.imageObjectPosition || "center",
-                transform: currentScene.imageScale ? `scale(${currentScene.imageScale})` : undefined,
-              }}
-              referrerPolicy="no-referrer"
-            />
+            {(() => {
+              const targetAsp = story.targetAspect || getPlatformPreset(story.targetPlatform).aspect;
+              const isWideOrSquareStory = targetAsp === "16:9" || targetAsp === "1:1";
+              const srcUrl = currentScene.imageUrl || story.coverUrl;
+              if (isWideOrSquareStory) {
+                return (
+                  <div className="relative flex h-full w-full items-center justify-center bg-[#1B1433]">
+                    <img
+                      src={srcUrl}
+                      alt=""
+                      aria-hidden="true"
+                      className="absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                      referrerPolicy="no-referrer"
+                    />
+                    <img
+                      key={currentScene.id}
+                      src={srcUrl}
+                      alt={`Adegan ${currentScene.sceneNumber}`}
+                      className={`relative z-10 max-h-full max-w-full object-contain shadow-2xl ${
+                        isPlaying ? kenBurnsClass : ""
+                      }`}
+                      style={{
+                        objectPosition: currentScene.imageObjectPosition || "center",
+                      }}
+                      referrerPolicy="no-referrer"
+                    />
+                  </div>
+                );
+              }
+              return (
+                <img
+                  key={currentScene.id}
+                  src={srcUrl}
+                  alt={`Adegan ${currentScene.sceneNumber}`}
+                  className={`h-full w-full object-cover ${isPlaying ? kenBurnsClass : ""}`}
+                  style={{
+                    objectPosition: currentScene.imageObjectPosition || "center",
+                    transform: currentScene.imageScale ? `scale(${currentScene.imageScale})` : undefined,
+                  }}
+                  referrerPolicy="no-referrer"
+                />
+              );
+            })()}
 
             {/* Atmospheric Mood Particles */}
             <div className="pointer-events-none absolute inset-0 overflow-hidden">

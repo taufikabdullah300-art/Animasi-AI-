@@ -51,6 +51,7 @@ export interface SceneItem {
   imageObjectPosition?: string;
   imageScale?: number;
   audioUrl?: string;
+  usedFallback?: boolean;
 }
 
 export interface StoryItem {
