@@ -1,4 +1,4 @@
-export type AppTab = "beranda" | "buat" | "perpustakaan" | "cara-pakai" | "tentang";
+export type AppTab = "beranda" | "buat" | "perpustakaan" | "watermark" | "cara-pakai" | "tentang";
 
 export type AgeGroup = "3-5 tahun" | "6-8 tahun" | "9-12 tahun";
 
@@ -115,3 +115,33 @@ export interface FolderSettings {
   mode: "auto" | "custom";
   activeFolderPath: string;
 }
+
+export type WatermarkPosition =
+  | "bottom-right"
+  | "bottom-left"
+  | "top-right"
+  | "top-left"
+  | "bottom-center";
+
+export type WatermarkSize = "small" | "medium" | "large";
+
+export type WatermarkColor = "white" | "yellow" | "black";
+
+export interface WatermarkSettings {
+  enabled: boolean;
+  text: string;
+  position: WatermarkPosition;
+  size: WatermarkSize;
+  opacity: number; // 20..100
+  color: WatermarkColor;
+  showBackground: boolean;
+}
+
+export interface UploadedCharacterPhoto {
+  name: string;
+  mimeType: string;
+  base64: string;
+  dataUrl: string;
+  updatedAt: string;
+}
+

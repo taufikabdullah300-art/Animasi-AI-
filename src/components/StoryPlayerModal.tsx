@@ -12,12 +12,18 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { StoryItem } from "../types";
+import { StoryItem, WatermarkSettings } from "../types";
 import { getPlatformPreset } from "../lib/constants";
 import { nativeSpeak, nativeStopSpeak } from "../lib/nativeBridge";
+import {
+  getWatermarkFontClass,
+  getWatermarkPositionClasses,
+  getWatermarkTextHex,
+} from "../lib/watermark";
 
 interface StoryPlayerModalProps {
   story: StoryItem;
+  watermarkSettings?: WatermarkSettings;
   onClose: () => void;
   onShare: (story: StoryItem) => void;
   onCreateNew: () => void;
@@ -25,6 +31,7 @@ interface StoryPlayerModalProps {
 
 export function StoryPlayerModal({
   story,
+  watermarkSettings,
   onClose,
   onShare,
   onCreateNew,
@@ -404,6 +411,33 @@ export function StoryPlayerModal({
                 <p className="mt-0.5 text-[15px] font-bold leading-snug sm:text-[16px]">
                   &ldquo;{currentScene.dialogue}&rdquo;
                 </p>
+              </div>
+            )}
+
+            {/* Active Watermark Overlay (clear of subtitles & face) */}
+            {watermarkSettings?.enabled && watermarkSettings.text.trim() && (
+              <div
+                className={`pointer-events-none absolute z-20 max-w-[65%] truncate font-extrabold ${getWatermarkPositionClasses(
+                  watermarkSettings.position,
+                  showSubtitle && watermarkSettings.position.startsWith("bottom")
+                )} ${getWatermarkFontClass(watermarkSettings.size)} ${
+                  watermarkSettings.showBackground
+                    ? watermarkSettings.color === "black"
+                      ? "rounded-full bg-white/75"
+                      : "rounded-full bg-[#18112A]/65"
+                    : ""
+                }`}
+                style={{
+                  color: getWatermarkTextHex(watermarkSettings.color),
+                  opacity: watermarkSettings.opacity / 100,
+                  textShadow: watermarkSettings.showBackground
+                    ? undefined
+                    : watermarkSettings.color === "black"
+                    ? "0 1px 4px rgba(255,255,255,0.75)"
+                    : "0 1px 4px rgba(0,0,0,0.75)",
+                }}
+              >
+                {watermarkSettings.text}
               </div>
             )}
 

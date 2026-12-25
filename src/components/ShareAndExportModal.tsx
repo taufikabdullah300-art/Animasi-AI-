@@ -11,15 +11,17 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { ExportAspect, ExportQuality, StoryItem } from "../types";
+import { ExportAspect, ExportQuality, StoryItem, WatermarkSettings } from "../types";
 import {
   estimateVideoSizeMb,
   exportStoryFolderZip,
   generatePdfBlob,
+  getStoryMp4FileName,
   renderStoryVideoBlob,
   sanitizeFolderName,
   triggerDownload,
 } from "../lib/exporter";
+import { renderWatermarkedJpegBlob } from "../lib/watermark";
 import {
   APP_ICON_URL,
   formatDurationLabel,
@@ -41,6 +43,7 @@ import {
 
 interface ShareAndExportModalProps {
   story: StoryItem;
+  watermarkSettings?: WatermarkSettings;
   initialMode?: "share" | "export";
   onClose: () => void;
   onStoryUpdated?: (story: StoryItem) => void;
@@ -48,6 +51,7 @@ interface ShareAndExportModalProps {
 
 export function ShareAndExportModal({
   story,
+  watermarkSettings,
   initialMode = "share",
   onClose,
   onStoryUpdated,
@@ -161,9 +165,12 @@ export function ShareAndExportModal({
     }
 
     const maxDur = fitTo30Sec && workingStory.durationSec > 30 ? 30 : undefined;
+    const wmKey = watermarkSettings
+      ? `${watermarkSettings.enabled}_${watermarkSettings.text}_${watermarkSettings.position}_${watermarkSettings.size}_${watermarkSettings.opacity}_${watermarkSettings.color}_${watermarkSettings.showBackground}`
+      : "none";
     const cacheKey = `${workingStory.id}_${quality}_${aspect}_${maxDur || "full"}_${
       workingStory.scenes.filter((s) => Boolean(s.audioUrl)).length
-    }_${workingStory.imageSourceMode || ""}`;
+    }_${workingStory.imageSourceMode || ""}_${wmKey}`;
     if (videoCacheRef.current?.key === cacheKey) {
       return videoCacheRef.current.result;
     }
@@ -171,6 +178,7 @@ export function ShareAndExportModal({
       story: workingStory,
       quality,
       aspect,
+      watermark: watermarkSettings,
       maxTotalDurationSec: maxDur,
       signal,
       onProgress: (pct, lbl) => {
@@ -256,14 +264,15 @@ export function ShareAndExportModal({
       return;
     }
     if (shareItemType === "cover") {
-      const res = await fetch(activeStory.coverUrl);
-      const blob = await res.blob();
+      const blob = await renderWatermarkedJpegBlob(activeStory.coverUrl, watermarkSettings).catch(
+        async () => (await fetch(activeStory.coverUrl)).blob()
+      );
       if (isNativeAndroid()) {
         await nativeSaveFile(folder, "sampul.jpg", blob, "image/jpeg");
-        setStatusNote(`Gambar sampul tersimpan di folder ${folder}.`);
+        setStatusNote(`Gambar sampul ber-watermark tersimpan di folder ${folder}.`);
       } else {
-        triggerDownload(blob, `${folder}.jpg`);
-        setStatusNote("Gambar sampul berhasil diunduh.");
+        triggerDownload(blob, `${folder}-sampul.jpg`);
+        setStatusNote("Gambar sampul ber-watermark berhasil diunduh.");
       }
       return;
     }
@@ -274,7 +283,7 @@ export function ShareAndExportModal({
     setStatusNote("");
     const shareTitle = platform === "YouTube" ? ytTitle : activeStory.title;
     const shareText = platform === "YouTube" ? `${ytTitle}\n\n${ytDesc}` : caption;
-    const folder = activeStory.folderName || sanitizeFolderName(activeStory.title);
+    const folder = activeStory.folderName || sanitizeFolderName(activeStory.title, activeStory.createdAt, activeStory.durationSec);
 
     if (isNativeAndroid()) {
       try {
@@ -289,9 +298,10 @@ export function ShareAndExportModal({
           mimeType = "application/pdf";
         } else if (shareItemType === "cover") {
           setStatusNote(`Menyiapkan sampul untuk ${platform}...`);
-          const res = await fetch(activeStory.coverUrl);
-          blob = await res.blob();
-          fileName = `${folder}.jpg`;
+          blob = await renderWatermarkedJpegBlob(activeStory.coverUrl, watermarkSettings).catch(
+            async () => (await fetch(activeStory.coverUrl)).blob()
+          );
+          fileName = `${folder}-sampul.jpg`;
           mimeType = "image/jpeg";
         } else {
           // Render (or reuse cached) real MP4 video before sharing to WA/IG/FB/YouTube
@@ -358,8 +368,9 @@ export function ShareAndExportModal({
 
     try {
       const video = await getOrRenderVideo(ac.signal);
-      const folder = activeStory.folderName || sanitizeFolderName(activeStory.title);
-      const baseName = `${folder}_${aspect.replace(":", "x")}_${quality}`;
+      const folder = activeStory.folderName || sanitizeFolderName(activeStory.title, activeStory.createdAt, activeStory.durationSec);
+      const mp4Name = getStoryMp4FileName(activeStory.title, video.ext);
+      const sizeMb = Math.max(0.1, Number((video.blob.size / (1024 * 1024)).toFixed(1)));
 
       if (saveFullFolderZip) {
         const resultMsg = await exportStoryFolderZip({
@@ -367,14 +378,15 @@ export function ShareAndExportModal({
           videoBlob: video.blob,
           videoExt: video.ext,
           sceneDurs: video.sceneDurs,
+          watermark: watermarkSettings,
           onProgress: (lbl) => setRenderLabel(lbl),
         });
         setStatusNote(resultMsg);
       } else if (isNativeAndroid()) {
-        setRenderLabel(`Menyimpan ${baseName}.${video.ext} ke folder HP...`);
+        setRenderLabel(`Menyimpan ${mp4Name} ke folder HP...`);
         const saved = await nativeSaveFile(
           folder,
-          `video_${aspect.replace(":", "x")}_${quality}.${video.ext}`,
+          mp4Name,
           video.blob,
           video.mimeType
         );
@@ -384,7 +396,7 @@ export function ShareAndExportModal({
               ? `${video.narratedCount}/${activeStory.scenes.length} suara narator`
               : "musik latar saja (suara AI sedang penuh/offline)";
           setStatusNote(
-            `Video ${folder}_video_${aspect.replace(":", "x")}_${quality}.${video.ext} (${resLabel}, ${video.durationSec} detik, ${voiceNote}) berhasil disimpan ke folder aktif!`
+            `Berhasil! File ${mp4Name} (${resLabel}, ${video.durationSec} detik, ${sizeMb} MB, ${voiceNote}) tersimpan di ${activeStory.folderLocation || "Master Folder"}/${folder}/${mp4Name}`
           );
         } else {
           setStatusNote(
@@ -392,13 +404,13 @@ export function ShareAndExportModal({
           );
         }
       } else {
-        triggerDownload(video.blob, `${baseName}.${video.ext}`);
+        triggerDownload(video.blob, mp4Name);
         const voiceNote =
           video.narratedCount > 0
             ? `${video.narratedCount}/${activeStory.scenes.length} suara narator`
             : "musik latar saja (suara AI sedang penuh/offline)";
         setStatusNote(
-          `Video ${baseName}.${video.ext} (${resLabel}, ${video.durationSec} detik, ${voiceNote}) berhasil diunduh!`
+          `Video ${mp4Name} (${resLabel}, ${video.durationSec} detik, ${sizeMb} MB, ${voiceNote}) berhasil diunduh!`
         );
       }
     } catch (err) {

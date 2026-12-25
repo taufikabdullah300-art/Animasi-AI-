@@ -379,7 +379,7 @@ jobs:
                   @JavascriptInterface
                   public String getActiveFolder() {
                       SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                      return prefs.getString(KEY_TREE_LABEL, "Movies/DongengAnimasiAI & Pictures/DongengAnimasiAI");
+                      return prefs.getString(KEY_TREE_LABEL, "DongengMiko");
                   }
 
                   @JavascriptInterface
@@ -478,7 +478,7 @@ jobs:
                   }
 
                   private Uri findOrCreateSafSubfolder(Uri treeUri, String treeDocId, String folderName) {
-                      String cacheKey = treeUri.toString() + "::" + folderName;
+                      String cacheKey = treeUri.toString() + "::" + treeDocId + "::" + folderName;
                       synchronized (safSubfolderCache) {
                           Uri cached = safSubfolderCache.get(cacheKey);
                           if (cached != null) return cached;
@@ -534,18 +534,40 @@ jobs:
 
                   private boolean writeStreamToDestination(String folderName, String fileName, String mimeType, InputStream in) {
                       try {
-                          String safeFolder = (folderName == null || folderName.isEmpty()) ? "Dongeng" : folderName.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+                          String rawFolder = (folderName == null || folderName.trim().isEmpty()) ? "Dongeng" : folderName.trim();
+                          String[] rawParts = rawFolder.split("/");
+                          java.util.List<String> folderSegments = new java.util.ArrayList<>();
+                          for (String part : rawParts) {
+                              String cleaned = part.trim().replaceAll("[^a-zA-Z0-9_\\-]", "_");
+                              if (!cleaned.isEmpty()) folderSegments.add(cleaned);
+                          }
+                          if (folderSegments.isEmpty()) folderSegments.add("Dongeng");
+                          StringBuilder safeFolderPathBuilder = new StringBuilder();
+                          for (int i = 0; i < folderSegments.size(); i++) {
+                              if (i > 0) safeFolderPathBuilder.append("/");
+                              safeFolderPathBuilder.append(folderSegments.get(i));
+                          }
+                          String safeFolder = safeFolderPathBuilder.toString();
                           String safeMime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
                           byte[] buffer = new byte[8192];
 
-                          // 1. Save neatly inside Master Folder -> <safeFolder>/<fileName> (auto-creating subfolder!)
+                          // 1. Save neatly inside Master Folder -> <storyFolder>/[gambar-adegan/]<fileName> (auto-creating nested subfolders!)
                           SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                           String savedTree = prefs.getString(KEY_TREE_URI, "");
                           if (!savedTree.isEmpty()) {
                               try {
                                   Uri treeUri = Uri.parse(savedTree);
-                                  String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                                  Uri subFolderUri = findOrCreateSafSubfolder(treeUri, treeDocId, safeFolder);
+                                  String currentDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                                  Uri subFolderUri = null;
+                                  for (String seg : folderSegments) {
+                                      Uri nextUri = findOrCreateSafSubfolder(treeUri, currentDocId, seg);
+                                      if (nextUri == null) {
+                                          subFolderUri = null;
+                                          break;
+                                      }
+                                      subFolderUri = nextUri;
+                                      currentDocId = DocumentsContract.getDocumentId(nextUri);
+                                  }
                                   Uri parentUri;
                                   String parentDocId;
                                   String targetName;
@@ -554,9 +576,10 @@ jobs:
                                       parentDocId = DocumentsContract.getDocumentId(subFolderUri);
                                       targetName = fileName;
                                   } else {
-                                      parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
-                                      parentDocId = treeDocId;
-                                      targetName = safeFolder + "_" + fileName;
+                                      String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                                      parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
+                                      parentDocId = rootDocId;
+                                      targetName = safeFolder.replace("/", "_") + "_" + fileName;
                                   }
                                   deleteExistingSafDoc(treeUri, parentDocId, targetName);
                                   Uri docUri = DocumentsContract.createDocument(getContentResolver(), parentUri, safeMime, targetName);
@@ -575,7 +598,7 @@ jobs:
                               } catch (Exception ignored) {
                                   // Invalidate cache if folder was manually deleted in File Manager
                                   synchronized (safSubfolderCache) {
-                                      safSubfolderCache.remove(savedTree + "::" + safeFolder);
+                                      safSubfolderCache.clear();
                                   }
                               }
                           }
@@ -591,13 +614,13 @@ jobs:
                               String relPath;
                               if (safeMime.startsWith("video/")) {
                                   collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-                                  relPath = Environment.DIRECTORY_MOVIES + "/DongengAnimasiAI/" + safeFolder;
+                                  relPath = Environment.DIRECTORY_MOVIES + "/DongengMiko/" + safeFolder;
                               } else if (safeMime.startsWith("image/")) {
                                   collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                                  relPath = Environment.DIRECTORY_PICTURES + "/DongengAnimasiAI/" + safeFolder;
+                                  relPath = Environment.DIRECTORY_PICTURES + "/DongengMiko/" + safeFolder;
                               } else {
                                   collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-                                  relPath = Environment.DIRECTORY_DOWNLOADS + "/DongengAnimasiAI/" + safeFolder;
+                                  relPath = Environment.DIRECTORY_DOWNLOADS + "/DongengMiko/" + safeFolder;
                               }
                               values.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
                               Uri itemUri = resolver.insert(collection, values);
@@ -614,7 +637,7 @@ jobs:
                                   }
                               }
                           } else {
-                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DongengAnimasiAI/" + safeFolder);
+                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DongengMiko/" + safeFolder);
                               if (!dir.exists()) dir.mkdirs();
                               File out = new File(dir, fileName);
                               try (FileOutputStream fos = new FileOutputStream(out)) {

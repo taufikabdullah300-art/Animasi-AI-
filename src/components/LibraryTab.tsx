@@ -13,7 +13,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { FolderSettings, StoryItem } from "../types";
+import { FolderSettings, StoryItem, WatermarkSettings } from "../types";
 import {
   APP_ICON_URL,
   formatDurationLabel,
@@ -31,6 +31,7 @@ import {
 interface LibraryTabProps {
   stories: StoryItem[];
   folderSettings: FolderSettings;
+  watermarkSettings?: WatermarkSettings;
   onFolderSettingsChange: (next: FolderSettings) => void;
   onPlay: (story: StoryItem) => void;
   onShare: (story: StoryItem) => void;
@@ -77,6 +78,7 @@ function formatTimeLabel(isoDate: string): string {
 export function LibraryTab({
   stories,
   folderSettings,
+  watermarkSettings,
   onFolderSettingsChange,
   onPlay,
   onShare,
@@ -175,6 +177,7 @@ export function LibraryTab({
     try {
       const msg = await exportStoryFolderZip({
         story,
+        watermark: watermarkSettings,
         onProgress: (lbl) => setFolderMsg(lbl),
       });
       setFolderMsg(msg);
@@ -425,7 +428,7 @@ export function LibraryTab({
                               {narratedCount}/{story.scenes.length} suara narator
                             </span>
                             <span className="truncate text-[#6E5D4E]">
-                              Folder: {story.folderName}
+                              Folder: {story.folderLocation || folderSettings.activeFolderPath}/{story.folderName}
                             </span>
                           </p>
                         </div>

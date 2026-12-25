@@ -15,11 +15,13 @@
   --color-border: rgba(51, 38, 26, 0.12);
 }
 
-html {
+html, body {
   font-family: 'Nunito', system-ui, -apple-system, sans-serif;
   background-color: var(--color-cream);
   color: var(--color-ink);
   scroll-behavior: smooth;
+  overflow-x: hidden;
+  max-width: 100%;
 }
 
 h1, h2, h3, h4, .font-display {

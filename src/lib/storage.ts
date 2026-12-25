@@ -1,4 +1,11 @@
-import { FolderSettings, GenerationCheckpoint, LocalAccount, LoginSecurityState, StoryItem } from "../types";
+import {
+  FolderSettings,
+  GenerationCheckpoint,
+  LocalAccount,
+  LoginSecurityState,
+  StoryItem,
+  UploadedCharacterPhoto,
+} from "../types";
 import { SAMPLE_STORY_MIKO } from "./constants";
 
 const ACCOUNT_KEY = "dongeng_ai_local_account_v1";
@@ -76,14 +83,14 @@ export function getFolderSettings(): FolderSettings {
     if (!raw) {
       return {
         mode: "auto",
-        activeFolderPath: "Movies/DongengAnimasiAI & Pictures/DongengAnimasiAI",
+        activeFolderPath: "DongengMiko",
       };
     }
     return JSON.parse(raw) as FolderSettings;
   } catch {
     return {
       mode: "auto",
-      activeFolderPath: "Movies/DongengAnimasiAI & Pictures/DongengAnimasiAI",
+      activeFolderPath: "DongengMiko",
     };
   }
 }
@@ -226,3 +233,38 @@ export async function getCheckpointFull(): Promise<GenerationCheckpoint | null> 
   }
   return getCheckpoint();
 }
+
+export async function saveUploadedCharacterPhoto(photo: UploadedCharacterPhoto): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE, "readwrite");
+    tx.objectStore(HANDLE_STORE).put(photo, "character_photo");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getUploadedCharacterPhoto(): Promise<UploadedCharacterPhoto | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, "readonly");
+      const req = tx.objectStore(HANDLE_STORE).get("character_photo");
+      req.onsuccess = () => resolve((req.result as UploadedCharacterPhoto) || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearUploadedCharacterPhoto(): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE, "readwrite");
+    tx.objectStore(HANDLE_STORE).delete("character_photo");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+

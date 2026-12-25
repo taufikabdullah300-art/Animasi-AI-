@@ -1,20 +1,59 @@
 import JSZip from "jszip";
 import { jsPDF } from "jspdf";
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
-import { ExportAspect, ExportQuality, SceneItem, StoryItem } from "../types";
+import { ExportAspect, ExportQuality, SceneItem, StoryItem, WatermarkSettings } from "../types";
 import { getDirectoryHandle } from "./storage";
 import { isNativeAndroid, nativeSaveFile } from "./nativeBridge";
 import { dataUrlToArrayBuffer } from "./storyMedia";
+import { drawWatermarkOnCanvas, renderWatermarkedJpegBlob } from "./watermark";
 
-export function sanitizeFolderName(title: string, isoDate?: string): string {
-  const cleanTitle = title
-    .replace(/[^a-zA-Z0-9\s]/g, "")
+function formatDurationSlug(durationSec: number): string {
+  if (!durationSec || durationSec < 60) {
+    return `${Math.max(10, Math.round(durationSec || 30))}-detik`;
+  }
+  const mins = Math.round(durationSec / 60);
+  return `${mins}-menit`;
+}
+
+export function slugifyStoryTitle(title: string): string {
+  const cleaned = title
+    .replace(/[^a-zA-Z0-9\s-]/g, "")
     .trim()
     .split(/\s+/)
-    .slice(0, 5)
-    .join("_");
+    .slice(0, 6)
+    .join("-");
+  return cleaned || "Dongeng-AI";
+}
+
+export function sanitizeFolderName(title: string, isoDate?: string, durationSec?: number): string {
   const datePart = (isoDate ? new Date(isoDate) : new Date()).toISOString().slice(0, 10);
-  return `${cleanTitle || "Dongeng_AI"}_${datePart}`;
+  const titleSlug = slugifyStoryTitle(title);
+  if (durationSec && durationSec > 0) {
+    return `${datePart}_${titleSlug}_${formatDurationSlug(durationSec)}`;
+  }
+  return `${datePart}_${titleSlug}`;
+}
+
+export function buildUniqueStoryFolderName(
+  title: string,
+  durationSec: number,
+  isoDate?: string,
+  existingFolderNames: string[] = []
+): string {
+  const base = sanitizeFolderName(title, isoDate, durationSec);
+  const existingSet = new Set(existingFolderNames.map((n) => n.toLowerCase()));
+  if (!existingSet.has(base.toLowerCase())) {
+    return base;
+  }
+  let counter = 2;
+  while (existingSet.has(`${base}_${counter}`.toLowerCase())) {
+    counter++;
+  }
+  return `${base}_${counter}`;
+}
+
+export function getStoryMp4FileName(title: string, ext: "mp4" | "webm" = "mp4"): string {
+  return `${slugifyStoryTitle(title)}.${ext}`;
 }
 
 function formatSrtTime(totalSeconds: number): string {
@@ -384,6 +423,7 @@ function renderStoryFrame(options: {
   f: number;
   sceneDurSec: number;
   aspect: ExportAspect;
+  watermark?: WatermarkSettings | null;
 }) {
   const {
     ctx,
@@ -400,6 +440,7 @@ function renderStoryFrame(options: {
     f,
     sceneDurSec,
     aspect,
+    watermark,
   } = options;
   const isVertical = aspect === "9:16";
   const isSquare = aspect === "1:1";
@@ -554,6 +595,13 @@ function renderStoryFrame(options: {
       wordCursor++;
     });
   });
+
+  // Burn permanent watermark safely away from subtitles and top scene tag
+  drawWatermarkOnCanvas(ctx, width, height, watermark, {
+    reserveSubtitleBottomPx: height - boxY + Math.round(height * 0.018),
+    sidePadPx: sidePad,
+    topPadPx: topY,
+  });
 }
 
 async function decodeSceneAudioBuffers(
@@ -676,6 +724,7 @@ async function renderStoryVideoMp4WebCodecs(options: {
   loadedImages: Array<HTMLImageElement | null>;
   decodedScenes: Array<AudioBuffer | null>;
   sceneDurs: number[];
+  watermark?: WatermarkSettings | null;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
 }): Promise<{ blob: Blob; ext: "mp4"; mimeType: "video/mp4" } | null> {
@@ -695,6 +744,7 @@ async function renderStoryVideoMp4WebCodecs(options: {
     loadedImages,
     decodedScenes,
     sceneDurs,
+    watermark,
     signal,
     onProgress,
   } = options;
@@ -860,6 +910,7 @@ async function renderStoryVideoMp4WebCodecs(options: {
           f,
           sceneDurSec: sceneDurs[sIdx],
           aspect,
+          watermark,
         });
 
         const timestampUs = Math.round((frameIndex * 1_000_000) / fps);
@@ -950,6 +1001,7 @@ export async function renderStoryVideoBlob(options: {
   story: StoryItem;
   quality: ExportQuality;
   aspect: ExportAspect;
+  watermark?: WatermarkSettings | null;
   maxTotalDurationSec?: number;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
@@ -961,7 +1013,7 @@ export async function renderStoryVideoBlob(options: {
   sceneDurs: number[];
   narratedCount: number;
 }> {
-  const { story, quality, aspect, maxTotalDurationSec, signal, onProgress } = options;
+  const { story, quality, aspect, watermark, maxTotalDurationSec, signal, onProgress } = options;
   const { width, height } = getVideoDimensions(quality, aspect);
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1003,6 +1055,7 @@ export async function renderStoryVideoBlob(options: {
     loadedImages,
     decodedScenes,
     sceneDurs,
+    watermark,
     signal,
     onProgress,
   });
@@ -1138,6 +1191,7 @@ export async function renderStoryVideoBlob(options: {
           f,
           sceneDurSec: sceneDurs[sIdx],
           aspect,
+          watermark,
         });
 
         renderedFrames++;
@@ -1191,43 +1245,70 @@ export async function exportStoryFolderZip(options: {
   videoBlob?: Blob;
   videoExt?: "mp4" | "webm";
   sceneDurs?: number[];
+  watermark?: WatermarkSettings | null;
   onProgress?: (label: string) => void;
 }): Promise<string> {
-  const { story, videoBlob, videoExt = "webm", sceneDurs, onProgress } = options;
-  const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt);
+  const { story, videoBlob, videoExt = "mp4", sceneDurs, watermark, onProgress } = options;
+  const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt, story.durationSec);
+  const mp4Name = getStoryMp4FileName(story.title, videoExt);
   const zip = new JSZip();
   const root = zip.folder(folder)!;
+  const sceneImgFolder = root.folder("gambar-adegan")!;
 
   onProgress?.("Menulis file cerita TXT dan subtitle SRT...");
-  root.file("cerita.txt", generateTxtContent(story));
-  root.file("subtitle.srt", generateSrtContent(story, sceneDurs));
+  const txtContent = generateTxtContent(story);
+  const srtContent = generateSrtContent(story, sceneDurs);
+  root.file("cerita.txt", txtContent);
+  root.file("subtitle.srt", srtContent);
 
   onProgress?.("Membuat buku cerita PDF...");
   const pdfBlob = await generatePdfBlob(story);
   root.file("cerita.pdf", pdfBlob);
 
-  onProgress?.("Menyimpan sampul dan gambar adegan JPG...");
+  onProgress?.("Menyimpan sampul, acuan karakter, dan gambar adegan JPG...");
   const coverData = await fetchImageAsDataUrl(story.coverUrl);
+  let coverJpgBlob: Blob | null = null;
   if (coverData) {
-    root.file("sampul.jpg", await dataUrlToJpegBlob(coverData));
+    coverJpgBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
+      dataUrlToJpegBlob(coverData)
+    );
+    root.file("sampul.jpg", coverJpgBlob);
   }
 
+  let charRefBlob: Blob | null = null;
+  const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
+  if (charRefData) {
+    charRefBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
+    if (charRefBlob) root.file("karakter-acuan.jpg", charRefBlob);
+  }
+
+  const sceneBlobs: Array<{ num: number; jpg?: Blob; wav?: Blob }> = [];
   for (const sc of story.scenes) {
+    let jpg: Blob | undefined;
     const imgData = await fetchImageAsDataUrl(sc.imageUrl);
     if (imgData) {
-      root.file(`adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`, await dataUrlToJpegBlob(imgData));
+      jpg = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
+        dataUrlToJpegBlob(imgData)
+      );
+      sceneImgFolder.file(`adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`, jpg);
     }
+    let wav: Blob | undefined;
     if (sc.audioUrl?.startsWith("data:audio/")) {
       const b64 = sc.audioUrl.split(",")[1];
       if (b64) {
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        root.file(`narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`, bytes);
+        wav = new Blob([bytes], { type: "audio/wav" });
+        if (sc.sceneNumber === 1) {
+          root.file("audio-narator.wav", wav);
+        }
+        sceneImgFolder.file(`audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`, wav);
       }
     }
+    sceneBlobs.push({ num: sc.sceneNumber, jpg, wav });
   }
 
   if (videoBlob) {
-    root.file(`video_dongeng.${videoExt}`, videoBlob);
+    root.file(mp4Name, videoBlob);
   }
 
   if (isNativeAndroid()) {
@@ -1237,51 +1318,53 @@ export async function exportStoryFolderZip(options: {
 
     if (videoBlob) {
       const vMime = videoExt === "mp4" ? "video/mp4" : "video/webm";
-      onProgress?.(`Menyimpan video_dongeng.${videoExt} ke folder HP...`);
-      videoSaved = await nativeSaveFile(folder, `video_dongeng.${videoExt}`, videoBlob, vMime);
+      onProgress?.(`Menyimpan ${mp4Name} ke folder HP...`);
+      videoSaved = await nativeSaveFile(folder, mp4Name, videoBlob, vMime);
       if (videoSaved) savedCount++;
     }
 
-    if (await nativeSaveFile(folder, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }), "text/plain")) savedCount++;
-    if (await nativeSaveFile(folder, "subtitle.srt", new Blob([generateSrtContent(story, sceneDurs)], { type: "text/plain" }), "application/x-subrip")) savedCount++;
+    if (await nativeSaveFile(folder, "cerita.txt", new Blob([txtContent], { type: "text/plain" }), "text/plain")) savedCount++;
+    if (await nativeSaveFile(folder, "subtitle.srt", new Blob([srtContent], { type: "text/plain" }), "application/x-subrip")) savedCount++;
     if (await nativeSaveFile(folder, "cerita.pdf", pdfBlob, "application/pdf")) savedCount++;
 
-    if (coverData) {
-      if (await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg")) savedCount++;
+    if (coverJpgBlob) {
+      if (await nativeSaveFile(folder, "sampul.jpg", coverJpgBlob, "image/jpeg")) savedCount++;
+    }
+    if (charRefBlob) {
+      if (await nativeSaveFile(folder, "karakter-acuan.jpg", charRefBlob, "image/jpeg")) savedCount++;
     }
 
-    for (const sc of story.scenes) {
-      const imgData = await fetchImageAsDataUrl(sc.imageUrl);
-      if (imgData) {
+    for (const item of sceneBlobs) {
+      if (item.jpg) {
         const ok = await nativeSaveFile(
-          folder,
-          `adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
-          await dataUrlToJpegBlob(imgData),
+          `${folder}/gambar-adegan`,
+          `adegan-${String(item.num).padStart(2, "0")}.jpg`,
+          item.jpg,
           "image/jpeg"
         );
         if (ok) savedCount++;
       }
-      if (sc.audioUrl?.startsWith("data:audio/")) {
-        const b64 = sc.audioUrl.split(",")[1];
-        if (b64) {
-          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-          const ok = await nativeSaveFile(
-            folder,
-            `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
-            new Blob([bytes], { type: "audio/wav" }),
-            "audio/wav"
-          );
-          if (ok) savedCount++;
+      if (item.wav) {
+        if (item.num === 1) {
+          const okMain = await nativeSaveFile(folder, "audio-narator.wav", item.wav, "audio/wav");
+          if (okMain) savedCount++;
         }
+        const ok = await nativeSaveFile(
+          `${folder}/gambar-adegan`,
+          `audio-adegan-${String(item.num).padStart(2, "0")}.wav`,
+          item.wav,
+          "audio/wav"
+        );
+        if (ok) savedCount++;
       }
     }
 
     if (savedCount > 0) {
       if (videoBlob && videoSaved) {
-        return `Video .${videoExt} dan ${savedCount - 1} file lainnya tersimpan di folder aktif (${folder}).`;
+        return `Video ${mp4Name} dan ${savedCount - 1} file lainnya tersimpan di folder aktif (${folder}).`;
       }
       if (videoBlob && !videoSaved) {
-        return `${savedCount} file tersimpan, tetapi video .${videoExt} gagal ditulis ke folder. Coba pilih folder lain atau gunakan Render Video Saja.`;
+        return `${savedCount} file tersimpan, tetapi ${mp4Name} gagal ditulis ke folder. Coba pilih folder lain atau gunakan Render Video Saja.`;
       }
       return `${savedCount} file cerita (PDF, TXT, SRT, JPG) tersimpan di folder aktif (${folder}).`;
     }
@@ -1297,14 +1380,22 @@ export async function exportStoryFolderZip(options: {
       if (perm === "granted") {
         onProgress?.("Menyimpan langsung ke folder pilihan Anda...");
         const subDir = await handle.getDirectoryHandle(folder, { create: true });
+        const imgDir = await subDir.getDirectoryHandle("gambar-adegan", { create: true });
         for (const [name, entry] of Object.entries(root.files)) {
           if (entry.dir) continue;
-          const shortName = name.replace(`${folder}/`, "");
-          const fh = await subDir.getFileHandle(shortName, { create: true });
-          const writable = await fh.createWritable();
+          const rel = name.replace(`${folder}/`, "");
           const blob = await entry.async("blob");
-          await writable.write(blob);
-          await writable.close();
+          if (rel.startsWith("gambar-adegan/")) {
+            const fh = await imgDir.getFileHandle(rel.replace("gambar-adegan/", ""), { create: true });
+            const writable = await fh.createWritable();
+            await writable.write(blob);
+            await writable.close();
+          } else {
+            const fh = await subDir.getFileHandle(rel, { create: true });
+            const writable = await fh.createWritable();
+            await writable.write(blob);
+            await writable.close();
+          }
         }
         return `Tersimpan langsung ke folder ${handle.name}/${folder}`;
       }
@@ -1321,9 +1412,10 @@ export async function exportStoryFolderZip(options: {
 
 export async function saveStoryPartsToMasterFolder(
   story: StoryItem,
-  onProgress?: (label: string) => void
+  onProgress?: (label: string) => void,
+  watermark?: WatermarkSettings | null
 ): Promise<number> {
-  const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt);
+  const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt, story.durationSec);
   let savedCount = 0;
 
   // Fast write of every story part into MasterFolder/<folder>/ on Android APK
@@ -1336,7 +1428,18 @@ export async function saveStoryPartsToMasterFolder(
 
     const coverData = await fetchImageAsDataUrl(story.coverUrl);
     if (coverData) {
-      if (await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg")) {
+      const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
+        dataUrlToJpegBlob(coverData)
+      );
+      if (await nativeSaveFile(folder, "sampul.jpg", coverBlob, "image/jpeg")) {
+        savedCount++;
+      }
+    }
+
+    const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
+    if (charRefData) {
+      const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
+      if (charBlob && (await nativeSaveFile(folder, "karakter-acuan.jpg", charBlob, "image/jpeg"))) {
         savedCount++;
       }
     }
@@ -1344,10 +1447,13 @@ export async function saveStoryPartsToMasterFolder(
     for (const sc of story.scenes) {
       const imgData = await fetchImageAsDataUrl(sc.imageUrl);
       if (imgData) {
+        const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
+          dataUrlToJpegBlob(imgData)
+        );
         const ok = await nativeSaveFile(
-          folder,
-          `adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
-          await dataUrlToJpegBlob(imgData),
+          `${folder}/gambar-adegan`,
+          `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
+          sceneBlob,
           "image/jpeg"
         );
         if (ok) savedCount++;
@@ -1355,10 +1461,14 @@ export async function saveStoryPartsToMasterFolder(
       if (sc.audioUrl?.startsWith("data:audio/")) {
         const buf = dataUrlToArrayBuffer(sc.audioUrl);
         if (buf && buf.byteLength > 0) {
+          const wavBlob = new Blob([buf], { type: "audio/wav" });
+          if (sc.sceneNumber === 1) {
+            if (await nativeSaveFile(folder, "audio-narator.wav", wavBlob, "audio/wav")) savedCount++;
+          }
           const ok = await nativeSaveFile(
-            folder,
-            `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
-            new Blob([buf], { type: "audio/wav" }),
+            `${folder}/gambar-adegan`,
+            `audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`,
+            wavBlob,
             "audio/wav"
           );
           if (ok) savedCount++;
@@ -1377,29 +1487,42 @@ export async function saveStoryPartsToMasterFolder(
       ).queryPermission?.({ mode: "readwrite" });
       if (perm === "granted") {
         const subDir = await handle.getDirectoryHandle(folder, { create: true });
-        const writePart = async (name: string, blob: Blob) => {
-          const fh = await subDir.getFileHandle(name, { create: true });
+        const imgDir = await subDir.getDirectoryHandle("gambar-adegan", { create: true });
+        const writePart = async (dir: FileSystemDirectoryHandle, name: string, blob: Blob) => {
+          const fh = await dir.getFileHandle(name, { create: true });
           const w = await fh.createWritable();
           await w.write(blob);
           await w.close();
           savedCount++;
         };
-        await writePart("cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }));
-        await writePart("subtitle.srt", new Blob([generateSrtContent(story)], { type: "application/x-subrip" }));
+        await writePart(subDir, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }));
+        await writePart(subDir, "subtitle.srt", new Blob([generateSrtContent(story)], { type: "application/x-subrip" }));
         const coverData = await fetchImageAsDataUrl(story.coverUrl);
-        if (coverData) await writePart("sampul.jpg", await dataUrlToJpegBlob(coverData));
+        if (coverData) {
+          const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
+            dataUrlToJpegBlob(coverData)
+          );
+          await writePart(subDir, "sampul.jpg", coverBlob);
+        }
+        const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
+        if (charRefData) {
+          const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
+          if (charBlob) await writePart(subDir, "karakter-acuan.jpg", charBlob);
+        }
         for (const sc of story.scenes) {
           const imgData = await fetchImageAsDataUrl(sc.imageUrl);
           if (imgData) {
-            await writePart(`adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`, await dataUrlToJpegBlob(imgData));
+            const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
+              dataUrlToJpegBlob(imgData)
+            );
+            await writePart(imgDir, `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`, sceneBlob);
           }
           if (sc.audioUrl?.startsWith("data:audio/")) {
             const buf = dataUrlToArrayBuffer(sc.audioUrl);
             if (buf && buf.byteLength > 0) {
-              await writePart(
-                `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
-                new Blob([buf], { type: "audio/wav" })
-              );
+              const wavBlob = new Blob([buf], { type: "audio/wav" });
+              if (sc.sceneNumber === 1) await writePart(subDir, "audio-narator.wav", wavBlob);
+              await writePart(imgDir, `audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`, wavBlob);
             }
           }
         }

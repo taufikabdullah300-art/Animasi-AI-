@@ -4,12 +4,16 @@ import {
   CheckCircle2,
   Download,
   Film,
+  Folder,
   FolderOpen,
+  ImagePlus,
   Play,
   RefreshCw,
   RotateCcw,
   Shuffle,
   Sparkles,
+  Stamp,
+  Trash2,
   WifiOff,
 } from "lucide-react";
 import {
@@ -21,6 +25,8 @@ import {
   SceneItem,
   StoryFormDraft,
   StoryItem,
+  UploadedCharacterPhoto,
+  WatermarkSettings,
 } from "../types";
 import {
   APP_ICON_URL,
@@ -33,12 +39,15 @@ import {
   getPlatformPreset,
   getResolutionLabel,
 } from "../lib/constants";
-import { sanitizeFolderName, saveStoryPartsToMasterFolder } from "../lib/exporter";
+import { buildUniqueStoryFolderName, saveStoryPartsToMasterFolder } from "../lib/exporter";
 import {
+  clearUploadedCharacterPhoto,
   getCheckpoint,
   getCheckpointFull,
+  getUploadedCharacterPhoto,
   saveCheckpointFull,
   saveStory,
+  saveUploadedCharacterPhoto,
 } from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
 import {
@@ -105,6 +114,10 @@ const getApiBase = getStoryApiBase;
 interface CreateStoryTabProps {
   initialDraft: StoryFormDraft | null;
   folderSettings: FolderSettings;
+  watermarkSettings?: WatermarkSettings;
+  existingFolderNames?: string[];
+  onOpenWatermark?: () => void;
+  onChangeMasterFolder?: () => void;
   onStoryCreated: (story: StoryItem) => void;
   onPlayStory: (story: StoryItem) => void;
   onSaveStory?: (story: StoryItem) => void;
@@ -129,6 +142,10 @@ const PIPELINE_STAGES = [
 export function CreateStoryTab({
   initialDraft,
   folderSettings,
+  watermarkSettings,
+  existingFolderNames = [],
+  onOpenWatermark,
+  onChangeMasterFolder,
   onStoryCreated,
   onPlayStory,
   onSaveStory,
@@ -157,7 +174,55 @@ export function CreateStoryTab({
   const [checkingServer, setCheckingServer] = useState(false);
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [imageSource, setImageSource] = useState<ImageSource>(() => getSavedImageSource());
+  const [uploadedPhoto, setUploadedPhoto] = useState<UploadedCharacterPhoto | null>(null);
+  const [photoNotice, setPhotoNotice] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelRef = useRef(false);
+
+  const handleUploadCharacterPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setPhotoNotice("Pilih file gambar (JPG, PNG, atau WebP).");
+      return;
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("Gagal membaca foto."));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
+      const photo: UploadedCharacterPhoto = {
+        name: file.name || "karakter-acuan.jpg",
+        mimeType: file.type || "image/jpeg",
+        base64,
+        dataUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      await saveUploadedCharacterPhoto(photo);
+      setUploadedPhoto(photo);
+      setPhotoNotice("Foto karakter tersimpan lokal dan otomatis dipakai untuk cerita berikutnya.");
+    } catch {
+      setPhotoNotice("Gagal membaca foto karakter. Coba pilih gambar lain.");
+    }
+  };
+
+  const handleClearUploadedPhoto = async () => {
+    await clearUploadedCharacterPhoto();
+    setUploadedPhoto(null);
+    setPhotoNotice("Foto karakter dihapus. Kembali memakai acuan bawaan.");
+  };
+
+  const handleUseDefaultMiko = () => {
+    setForm((prev) => ({
+      ...prev,
+      mainCharacter: "Miko si kucing oranye memakai syal biru",
+    }));
+    setPhotoNotice("Karakter diatur ke Miko si kucing oranye bawaan.");
+  };
 
   const handleSelectImageSource = (src: ImageSource) => {
     setImageSource(src);
@@ -206,7 +271,12 @@ export function CreateStoryTab({
     const enrichedScenes: SceneItem[] = applyBuiltInArtToScenes(cp.scenes);
 
     const createdAt = new Date().toISOString();
-    const folderName = sanitizeFolderName(activeForm.title, createdAt);
+    const folderName = buildUniqueStoryFolderName(
+      activeForm.title,
+      activeForm.durationSec,
+      createdAt,
+      existingFolderNames
+    );
     const newStory: StoryItem = {
       id: cp.id,
       title: activeForm.title.trim(),
@@ -220,7 +290,7 @@ export function CreateStoryTab({
       youtubeDescription: cp.storyMeta.youtubeDescription,
       wordCount: cp.storyMeta.wordCount,
       coverUrl: enrichedScenes[0]?.imageUrl || APP_ICON_URL,
-      characterSheetUrl: APP_ICON_URL,
+      characterSheetUrl: uploadedPhoto?.dataUrl || APP_ICON_URL,
       scenes: enrichedScenes,
       createdAt,
       folderName,
@@ -246,6 +316,9 @@ export function CreateStoryTab({
   useEffect(() => {
     void getCheckpointFull().then((full) => {
       if (full) setCheckpoint(full);
+    });
+    void getUploadedCharacterPhoto().then((photo) => {
+      if (photo) setUploadedPhoto(photo);
     });
   }, []);
 
@@ -344,9 +417,9 @@ export function CreateStoryTab({
 
     let currentMeta = resumeFrom?.storyMeta;
     let scenes: SceneItem[] = resumeFrom?.scenes ? [...resumeFrom.scenes] : [];
-    let characterSheetUrl = resumeFrom?.characterSheetUrl || "";
-    let characterSheetBase64 = "";
-    let characterSheetMime = "image/png";
+    let characterSheetUrl = resumeFrom?.characterSheetUrl || uploadedPhoto?.dataUrl || "";
+    let characterSheetBase64 = uploadedPhoto?.base64 || "";
+    let characterSheetMime = uploadedPhoto?.mimeType || "image/png";
     let coverUrl = resumeFrom?.coverUrl || "";
     let currentStage = resumeFrom?.stage || 0;
     let currentPercent = resumeFrom?.percent || 0;
@@ -482,7 +555,7 @@ export function CreateStoryTab({
         scenes = svgBatch.scenes;
         if (svgBatch.fallbackCount > 0) usedSvgFallback = true;
         coverUrl = scenes[0]?.imageUrl || coverUrl || APP_ICON_URL;
-        characterSheetUrl = coverUrl;
+        characterSheetUrl = uploadedPhoto?.dataUrl || coverUrl;
       } else {
         // STAGE 3: Generate 1 character reference image (paid raster image model)
         if (!characterSheetUrl) {
@@ -588,7 +661,12 @@ export function CreateStoryTab({
       // STAGE 6: Finalize and save locally to IndexedDB
       updateProgress(6, 98, "Menyimpan cerita, adegan, gambar, dan subtitle ke perangkat...");
       const createdAt = new Date().toISOString();
-      const folderName = sanitizeFolderName(activeForm.title, createdAt);
+      const folderName = buildUniqueStoryFolderName(
+        activeForm.title,
+        activeForm.durationSec,
+        createdAt,
+        existingFolderNames
+      );
       const newStory: StoryItem = {
         id: jobId,
         title: activeForm.title.trim(),
@@ -602,7 +680,7 @@ export function CreateStoryTab({
         youtubeDescription: currentMeta.youtubeDescription,
         wordCount: currentMeta.wordCount,
         coverUrl: coverUrl || scenes[0]?.imageUrl || APP_ICON_URL,
-        characterSheetUrl: characterSheetUrl || undefined,
+        characterSheetUrl: characterSheetUrl || uploadedPhoto?.dataUrl || undefined,
         scenes,
         createdAt,
         folderName,
@@ -618,7 +696,7 @@ export function CreateStoryTab({
       // Automatically write every part (txt, srt, cover, scene jpg, wav) into its own subfolder inside Master Folder
       try {
         updateProgress(6, 99, `Menyimpan file per adegan ke folder ${folderName}...`);
-        await saveStoryPartsToMasterFolder(newStory);
+        await saveStoryPartsToMasterFolder(newStory, undefined, watermarkSettings);
       } catch {
         // Non-fatal: story is already safely stored inside IndexedDB
       }
@@ -910,7 +988,7 @@ export function CreateStoryTab({
         );
         await saveStory(fixed.story);
         try {
-          await saveStoryPartsToMasterFolder(fixed.story);
+          await saveStoryPartsToMasterFolder(fixed.story, undefined, watermarkSettings);
         } catch {
           // non-fatal
         }
@@ -1012,7 +1090,7 @@ export function CreateStoryTab({
   }
 
   return (
-    <div className="mx-auto max-w-4xl pb-24 lg:pb-10">
+    <div className="mx-auto max-w-4xl pb-28">
       <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-display text-[26px] font-bold text-[#33261A]">Buat Cerita Baru</h1>
@@ -1151,23 +1229,91 @@ export function CreateStoryTab({
         </div>
 
         {/* Langkah 2 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
-          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
-            2. Karakter utama
-          </label>
+        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2 space-y-3">
+          <div>
+            <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
+              2. Karakter utama
+            </label>
+            <input
+              type="text"
+              value={form.mainCharacter}
+              onChange={(e) => setForm({ ...form, mainCharacter: e.target.value })}
+              placeholder="Contoh: Miko si kucing oranye, harimau, robot, anak bernama Budi"
+              className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+            />
+          </div>
+
           <input
-            type="text"
-            value={form.mainCharacter}
-            onChange={(e) => setForm({ ...form, mainCharacter: e.target.value })}
-            placeholder="Contoh: Miko si kucing oranye, harimau, robot, anak bernama Budi"
-            className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={handleUploadCharacterPhoto}
           />
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex min-h-[52px] flex-1 min-w-[160px] items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white whitespace-nowrap hover:bg-[#5436D6]"
+            >
+              <ImagePlus className="h-4 w-4 shrink-0" />
+              <span>{uploadedPhoto ? "Ganti Gambar" : "Upload Foto Karakter"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleUseDefaultMiko}
+              className="flex min-h-[52px] flex-1 min-w-[160px] items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-[#FFF8EC] px-4 text-[14px] font-bold text-[#6C4CF1] whitespace-nowrap hover:bg-[#FFF1B8]"
+            >
+              <Sparkles className="h-4 w-4 shrink-0" />
+              <span>Pakai Miko Bawaan</span>
+            </button>
+          </div>
+
+          {uploadedPhoto && (
+            <div className="space-y-2.5 rounded-[16px] bg-[#FFF8EC] p-3 border border-[#33261A]/10">
+              <div className="aspect-video w-full overflow-hidden rounded-[12px] bg-white">
+                <img
+                  src={uploadedPhoto.dataUrl}
+                  alt="Pratinjau foto karakter yang diunggah"
+                  className="h-full w-full object-cover"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-[13px] font-bold text-[#33261A]">
+                  {uploadedPhoto.name}
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex min-h-[40px] items-center gap-1 rounded-[10px] border border-[#6C4CF1]/25 bg-white px-3 text-[13px] font-bold text-[#6C4CF1] whitespace-nowrap"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    <span>Ganti Gambar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearUploadedPhoto()}
+                    className="flex min-h-[40px] items-center gap-1 rounded-[10px] border border-red-200 bg-white px-3 text-[13px] font-bold text-red-700 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Hapus Gambar</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {photoNotice && (
+            <p className="text-[13px] font-semibold text-[#6C4CF1]">{photoNotice}</p>
+          )}
         </div>
 
         {/* Langkah 3 */}
         <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
           <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">3. Umur anak</p>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="flex flex-wrap gap-2">
             {AGE_GROUPS.map((age) => {
               const active = form.ageGroup === age;
               return (
@@ -1175,7 +1321,7 @@ export function CreateStoryTab({
                   key={age}
                   type="button"
                   onClick={() => setForm({ ...form, ageGroup: age })}
-                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-2 text-center text-[14px] font-bold transition ${
+                  className={`flex min-h-[52px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-center text-[14px] font-bold whitespace-nowrap transition ${
                     active
                       ? "bg-[#6C4CF1] text-white shadow-xs"
                       : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
@@ -1191,7 +1337,7 @@ export function CreateStoryTab({
         {/* Langkah 5 */}
         <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
           <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">5. Gaya gambar</p>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="flex flex-wrap gap-2">
             {ART_STYLES.map((st) => {
               const active = form.artStyle === st.id;
               return (
@@ -1199,7 +1345,7 @@ export function CreateStoryTab({
                   key={st.id}
                   type="button"
                   onClick={() => setForm({ ...form, artStyle: st.id })}
-                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-2 text-center text-[14px] font-bold transition ${
+                  className={`flex min-h-[52px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-center text-[14px] font-bold whitespace-nowrap transition ${
                     active
                       ? "bg-[#2FA8FF] text-white shadow-xs"
                       : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#2FA8FF]/15"
@@ -1264,7 +1410,7 @@ export function CreateStoryTab({
         {/* Langkah 4 */}
         <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
           <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">4. Durasi video</p>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="flex flex-wrap gap-2">
             {DURATION_OPTIONS.map((d) => {
               const active = form.durationSec === d.seconds;
               return (
@@ -1272,7 +1418,7 @@ export function CreateStoryTab({
                   key={d.seconds}
                   type="button"
                   onClick={() => setForm({ ...form, durationSec: d.seconds })}
-                  className={`flex min-h-[56px] items-center justify-center rounded-[14px] px-3 text-[15px] font-bold transition tabular-nums ${
+                  className={`flex min-h-[52px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-[14px] sm:text-[15px] font-bold whitespace-nowrap transition tabular-nums ${
                     active
                       ? "bg-[#6C4CF1] text-white shadow-xs"
                       : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
@@ -1318,17 +1464,61 @@ export function CreateStoryTab({
             className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
           />
         </div>
+        {/* Ringkasan Tujuan Master Folder & Watermark */}
+        <div className="rounded-[20px] bg-white p-4 shadow-sm border border-[#33261A]/10 lg:col-span-2 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 rounded-[14px] bg-[#FFF8EC] px-3.5 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Folder className="h-5 w-5 shrink-0 text-[#2FA8FF]" />
+              <div className="min-w-0">
+                <p className="text-[12px] font-bold text-[#6E5D4E]">Master Folder Tujuan</p>
+                <p className="truncate text-[14px] font-bold text-[#33261A]">
+                  {folderSettings.activeFolderPath}
+                </p>
+              </div>
+            </div>
+            {onChangeMasterFolder && (
+              <button
+                type="button"
+                onClick={onChangeMasterFolder}
+                className="min-h-[40px] shrink-0 rounded-[10px] border border-[#6C4CF1]/25 bg-white px-3 text-[13px] font-bold text-[#6C4CF1] whitespace-nowrap"
+              >
+                Ubah
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 rounded-[14px] bg-[#FFF8EC] px-3.5 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Stamp className="h-5 w-5 shrink-0 text-[#6C4CF1]" />
+              <div className="min-w-0">
+                <p className="text-[12px] font-bold text-[#6E5D4E]">Watermark Video &amp; JPG</p>
+                <p className="truncate text-[14px] font-bold text-[#33261A]">
+                  {watermarkSettings?.enabled ? watermarkSettings.text : "Nonaktif"}
+                </p>
+              </div>
+            </div>
+            {onOpenWatermark && (
+              <button
+                type="button"
+                onClick={onOpenWatermark}
+                className="min-h-[40px] shrink-0 rounded-[10px] border border-[#6C4CF1]/25 bg-white px-3 text-[13px] font-bold text-[#6C4CF1] whitespace-nowrap"
+              >
+                Ubah
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Big sticky orange BUAT ANIMASI button */}
-      <div className="sticky bottom-[82px] z-20 mt-5">
+      {/* Big sticky orange BUAT ANIMASI button right above the 6-tab bottom bar */}
+      <div className="sticky bottom-[76px] z-20 mt-4">
         <button
           type="button"
           onClick={() => runPipeline(null)}
-          className="flex min-h-[60px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[18px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
+          className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[17px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
         >
-          <Film className="h-6 w-6" />
-          <span>BUAT ANIMASI</span>
+          <Film className="h-6 w-6 shrink-0" />
+          <span className="whitespace-nowrap">BUAT ANIMASI</span>
         </button>
       </div>
     </div>
