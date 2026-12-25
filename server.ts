@@ -600,10 +600,9 @@ app.post("/api/ai/scene-svg", async (req, res) => {
         ? "cute polished stylized 3D animated children's movie look using smooth radialGradient spheres, glossy white specular highlights, soft colored shadows, rounded chubby friendly proportions, minimal soft outlines"
         : "charming modern 2D children's cartoon look (like PBS Kids / Disney Junior / Studio Ghibli storybook flat vector), smooth rounded outlines (#2F2118, stroke-width 3-4, stroke-linecap round, stroke-linejoin round), bright cheerful cel shading";
 
-    const safeTop = Math.round(viewH * 0.22);
-    const safeMid = Math.round(viewH * 0.48);
-    const groundY = Math.round(viewH * 0.72);
+    const feetY = Math.round(viewH * (ratio === "9:16" ? 0.74 : ratio === "1:1" ? 0.76 : 0.78));
     const centerX = Math.round(viewW * 0.5);
+    const heroScale = ratio === "9:16" ? "1.18" : ratio === "1:1" ? "1.12" : "1.02";
 
     const promptText = [
       `You are illustrating a beloved, adorable children's cartoon storybook frame as clean standalone SVG.`,
@@ -617,16 +616,23 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       `Mood hint: "${String(effectType ?? "none")}"`,
       `Visual art style: ${styleNotes}`,
       ``,
-      `CARTOON CHARACTER ANATOMY & QUALITY RULES (CRITICAL):`,
-      `1. Draw the MAIN CHARACTER large and unmistakable centered around x=${centerX}, head near y=${safeTop + Math.round((groundY - safeTop) * 0.34)}, torso near y=${safeMid}, feet/paws standing firmly on the floor/path at y=${groundY} with a soft translucent ground shadow <ellipse>.`,
-      `2. Use cute, appealing chibi/storybook proportions (big round head ~40% of total height, smooth rounded cheeks with soft pink blush ovals, expressive friendly eyes with dark iris + large white sparkle highlight + tiny secondary highlight, cute small nose and happy/curious curved smile mouth).`,
-      `3. Build body, hair, hijab/hat, ears, fur, sleeves, hands, trousers/skirt, and shoes using SMOOTH curved <path d="M... C... Q... Z"> Bezier curves and rounded <ellipse>/<circle> shapes with stroke-linecap="round" and stroke-linejoin="round".`,
-      `4. NEVER draw stick-figure arms or legs, NEVER draw blocky rectangular heads or upside-down shield beards/hair, NEVER leave arms/props floating disconnected from shoulders, NEVER hide the face.`,
-      `5. Draw the character actively performing THIS scene's action (walking, tinkering with tools, holding a glowing solar lamp, exploring jungle, talking with a friend, smiling warmly at sunset) and include clear story props (desk, lamp, toolbox, solar panel, trees, flowers, path, bed, books, etc.).`,
-      `6. Draw a FULL rich layered scene background: <defs> sky/wall <linearGradient>, glowing sun/moon/lamp <radialGradient>, clouds/stars/window/curtains, distant hills/furniture/shelves, textured midground grass/floorboards, and warm foreground framing details.`,
-      `7. Keep head & body comfortably inside x: ${Math.round(viewW * 0.14)}..${Math.round(viewW * 0.86)}, y: ${safeTop}..${Math.round(viewH * 0.80)} so top dialogue bubbles and bottom subtitles NEVER cover the character.`,
-      `8. STRICTLY NO <text>, NO speech bubbles, NO watermarks, NO <script>, NO <style>, NO <image>, NO <foreignObject>, NO external URLs, NO bare '&' characters.`,
-      `9. Draw 50 to 110 clean, well-layered SVG shapes (back-to-front painter's order: sky/wall → lights → far background → furniture/trees → ground/floor → character shadow → back limbs/hair → torso/outfit → head/face/ears/front hair → front arms & props → sparkles/accents).`,
+      `CONNECTED CHARACTER RIG BLUEPRINT (MANDATORY — ZERO FLOATING PARTS!):`,
+      `1. Wrap the ENTIRE main character inside ONE single group: <g id="hero" transform="translate(${centerX}, ${feetY}) scale(${heroScale})"> ... </g> so every body part uses LOCAL coordinates where (0, 0) is the floor between the feet.`,
+      `2. Inside <g id="hero">, build back-to-front using these EXACT OVERLAPPING LOCAL JOINTS (adapt silhouette for human/cat/tiger/robot/bird, ALWAYS keeping joints overlapped by 15-25px!):`,
+      `   - Ground shadow: <ellipse cx="0" cy="0" rx="74" ry="16" fill="rgba(0,0,0,0.22)"/>`,
+      `   - Tail (only if animal): smooth thick curved <path> starting INSIDE the hip at (-35, -95) or (35, -95) and curving gracefully outward.`,
+      `   - Legs & feet/paws: left leg & right leg start INSIDE the lower torso at y=-115 and touch y=-4 (thick rounded limbs/trousers/shoes/paws, NEVER thin stick lines, NEVER floating).`,
+      `   - Torso & outfit: smooth rounded bean/pear torso spanning x=-62..62, y=-215..-75 with outfit (vest/shirt/dress/scarf/robot panel) drawn cleanly clipped inside that silhouette.`,
+      `   - Neck/collar/scarf connector (MANDATORY): rounded shape spanning x=-28..28, y=-240..-190 so it bridges and overlaps BOTH the torso top (y=-215) AND the head bottom (y=-222) with ZERO gap.`,
+      `   - Back & front arms: thick rounded curved arms whose shoulder roots start INSIDE the torso shoulders at (-50, -188) and (50, -188) and reach smoothly toward the prop (lamp, solar panel, tool, book, wave). Add rounded hands/paws on the ends of the arms.`,
+      `   - Head: smooth rounded face centered at (0, -305), rx=86, ry=80 (so bottom chin is at y=-225, DIRECTLY resting on/overlapping the neck/collar and shoulders!).`,
+      `   - Facial features (centered inside head around y=-305): cute large expressive eyes at (-30, -306) and (30, -306) with dark iris + large white sparkle dot + tiny highlight, soft pink blush cheeks at (-50, -284) and (50, -284), small nose at (0, -290), happy/curious curved smile mouth at y=-274. Add ears/hair/hijab/hat/glasses/whiskers firmly overlapping the head edge.`,
+      `3. NEVER leave an empty gap between head and torso! NEVER float detached arms, paws, legs, or tails in mid-air! Check every limb root coordinate overlaps the torso by at least 15px.`,
+      `4. Scene props & furniture layering: draw walls/sky/window/bookshelf/trees/sun/moon/hills FIRST (behind <g id="hero">). If a desk/table is in front of the character, draw the desk cleanly across the lower legs/waist (or beside the character) so the character's torso, arms, neck, and face remain fully intact and natural.`,
+      `5. Draw a FULL rich layered scene background: <defs> sky/wall <linearGradient>, glowing sun/moon/lamp <radialGradient>, clouds/stars/window/curtains, distant hills/furniture/shelves, textured midground grass/floorboards, and warm foreground framing details.`,
+      `6. Keep hero comfortably inside x: ${Math.round(viewW * 0.14)}..${Math.round(viewW * 0.86)}, y: ${Math.round(viewH * 0.20)}..${Math.round(viewH * 0.80)} so top dialogue bubbles and bottom subtitles NEVER cover the face.`,
+      `7. STRICTLY NO <text>, NO speech bubbles, NO watermarks, NO <script>, NO <style>, NO <image>, NO <foreignObject>, NO external URLs, NO bare '&' characters.`,
+      `8. Draw 50 to 105 clean, well-layered SVG shapes with smooth cubic Bezier curves and stroke-linecap="round" stroke-linejoin="round".`,
     ].join("\n");
 
     const attempts: Array<{
