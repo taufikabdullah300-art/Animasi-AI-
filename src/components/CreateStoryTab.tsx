@@ -535,9 +535,9 @@ export function CreateStoryTab({
         },
         () => cancelRef.current,
         {
-          timeoutMs: 9500,
+          timeoutMs: 12000,
           maxRetry: 1,
-          gapMs: 500,
+          gapMs: 650,
           maxConsecutiveFailures: 2,
         }
       );

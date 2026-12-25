@@ -969,8 +969,8 @@ export async function renderStoryVideoBlob(options: {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas video tidak tersedia di peramban ini.");
 
-  const fps = 20;
-  const bitrate = quality === "1080p" ? 2_800_000 : 1_600_000;
+  const fps = 24;
+  const bitrate = quality === "1080p" ? 3_500_000 : 2_000_000;
 
   // Decode recorded narration audio first so slide timings never cut off speech
   onProgress?.(3, "Menyelaraskan durasi slide & narasi...");

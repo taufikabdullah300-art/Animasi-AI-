@@ -602,10 +602,10 @@ app.post("/api/ai/scene-svg", async (req, res) => {
       `- Vary pose, framing, background elements, and lighting from scene to scene (morning → adventure → sunset/night if appropriate).`,
       `- Use <defs> with <linearGradient> and <radialGradient> for depth and warmth.`,
       `- STRICTLY NO <text> elements, NO speech bubbles, NO watermarks, NO <script>, NO <image>, NO <foreignObject>, NO external URLs.`,
-      `- Aim for 32 to 68 clean, expressive SVG shapes/paths so it looks vivid, charming, and renders fast.`,
+      `- Aim for 45 to 110 clean, expressive SVG shapes/paths so the character and background look vivid, detailed, and charming.`,
     ].join("\n");
 
-    const models = ["gemini-3.5-flash-lite", "gemini-helium"];
+    const models = ["gemini-helium", "gemini-3.5-flash-lite"];
     let validSvg: string | null = null;
     let lastErr: unknown = null;
     for (let mIdx = 0; mIdx < models.length; mIdx++) {

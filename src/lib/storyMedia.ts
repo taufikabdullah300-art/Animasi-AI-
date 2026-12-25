@@ -251,7 +251,7 @@ export async function fetchSceneSvgAsImage(
             aspectRatio: targetAspect,
           }),
         },
-        35000,
+        45000,
         signal
       );
 
@@ -461,6 +461,7 @@ export async function generateScenesSvgParallel(options: {
   scenes: SceneItem[];
   generatedCount: number;
   fallbackCount: number;
+  fallbackIndices: number[];
   fatalAuthError: boolean;
 }> {
   const {
@@ -483,13 +484,20 @@ export async function generateScenesSvgParallel(options: {
     .filter((idx) => idx >= 0);
 
   if (todoIndices.length === 0) {
-    return { scenes: nextScenes, generatedCount: 0, fallbackCount: 0, fatalAuthError: false };
+    return {
+      scenes: nextScenes,
+      generatedCount: 0,
+      fallbackCount: 0,
+      fallbackIndices: [],
+      fatalAuthError: false,
+    };
   }
 
   let cursor = 0;
   let completed = 0;
   let generatedCount = 0;
   let fallbackCount = 0;
+  const fallbackIndices: number[] = [];
   let fatalAuthError = false;
 
   const runWorker = async () => {
@@ -498,7 +506,7 @@ export async function generateScenesSvgParallel(options: {
       const idx = todoIndices[cursor++];
       const sc = nextScenes[idx];
       if (completed > 0 && concurrency === 1) {
-        await delay(250, signal);
+        await delay(400, signal);
         if (fatalAuthError || shouldCancel?.() || signal?.aborted) break;
       }
       onProgress?.(completed, todoIndices.length, sc.sceneNumber);
@@ -529,8 +537,12 @@ export async function generateScenesSvgParallel(options: {
         imageScale: 1.0,
       };
 
-      if (res.usedFallback) fallbackCount++;
-      else generatedCount++;
+      if (res.usedFallback) {
+        fallbackCount++;
+        fallbackIndices.push(idx);
+      } else {
+        generatedCount++;
+      }
       if (res.fatalAuthError) fatalAuthError = true;
 
       completed++;
@@ -544,7 +556,7 @@ export async function generateScenesSvgParallel(options: {
   );
   await Promise.all(workers);
 
-  return { scenes: nextScenes, generatedCount, fallbackCount, fatalAuthError };
+  return { scenes: nextScenes, generatedCount, fallbackCount, fallbackIndices, fatalAuthError };
 }
 
 export async function regenerateStorySvgIllustrations(
@@ -578,10 +590,11 @@ export async function regenerateStorySvgIllustrations(
     },
   });
 
-  // Never overwrite an existing real scene image with blank fallback sky if a single call failed
+  // Never overwrite an existing scene image if the redraw call fell back or was canceled
+  const fallbackSet = new Set(res.fallbackIndices);
   const mergedScenes = res.scenes.map((newSc, i) => {
     const oldUrl = story.scenes[i]?.imageUrl;
-    if (!newSc.imageUrl && oldUrl) {
+    if ((!newSc.imageUrl || fallbackSet.has(i)) && oldUrl) {
       return { ...newSc, imageUrl: oldUrl };
     }
     return newSc;
