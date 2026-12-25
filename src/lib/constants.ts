@@ -15,9 +15,12 @@ export interface PlatformPreset {
   label: string;
   shortLabel: string;
   aspect: ExportAspect;
+  orientationLabel: string;
   defaultDurationSec: number;
+  defaultSceneCount: number;
   recommendedDurations: number[];
   maxDurationSec?: number;
+  promptFraming: string;
   note: string;
 }
 
@@ -27,43 +30,107 @@ export const PLATFORM_PRESETS: PlatformPreset[] = [
     label: "Status WA",
     shortLabel: "Status WA",
     aspect: "9:16",
+    orientationLabel: "Vertikal",
     defaultDurationSec: 30,
+    defaultSceneCount: 6,
     recommendedDurations: [30],
     maxDurationSec: 30,
-    note: "Cerita, narasi, subtitle, dan slide pas 30 detik (layar vertikal).",
+    promptFraming: "vertical portrait 9:16 format for WhatsApp Status, main character centered with clean top and bottom safe margin for subtitle",
+    note: "Vertikal 9:16 · otomatis 6 adegan (30 dtk) agar pas 1 Status WhatsApp.",
+  },
+  {
+    id: "tiktok",
+    label: "TikTok",
+    shortLabel: "TikTok",
+    aspect: "9:16",
+    orientationLabel: "Vertikal",
+    defaultDurationSec: 60,
+    defaultSceneCount: 12,
+    recommendedDurations: [30, 60, 108, 168],
+    note: "Vertikal 9:16 · otomatis 12 adegan (1 mnt) dengan area aman teks & tombol TikTok.",
+    promptFraming: "vertical portrait 9:16 format for TikTok, main character centered slightly above lower third, leave right/bottom margin clear for UI buttons and subtitle",
   },
   {
     id: "youtube_shorts",
-    label: "YouTube Shorts / Reels",
-    shortLabel: "Shorts / Reels",
+    label: "YouTube Shorts",
+    shortLabel: "YT Shorts",
     aspect: "9:16",
+    orientationLabel: "Vertikal",
     defaultDurationSec: 60,
+    defaultSceneCount: 12,
     recommendedDurations: [30, 60],
     maxDurationSec: 60,
-    note: "Layar vertikal dengan area aman teks di atas tombol Reels/Shorts.",
+    promptFraming: "vertical portrait 9:16 format for YouTube Shorts, main character centered clearly, clean lower safe margin for captions",
+    note: "Vertikal 9:16 · otomatis 12 adegan (1 mnt) khusus YouTube Shorts.",
+  },
+  {
+    id: "ig_reels",
+    label: "IG Reels / Cerita",
+    shortLabel: "IG Reels/Story",
+    aspect: "9:16",
+    orientationLabel: "Vertikal",
+    defaultDurationSec: 30,
+    defaultSceneCount: 6,
+    recommendedDurations: [30, 60],
+    promptFraming: "vertical portrait 9:16 format for Instagram Reels and Instagram Story, keep subject centered with clean top and bottom safe margins",
+    note: "Vertikal 9:16 · otomatis 6 adegan (30 dtk) cocok untuk Reels & Cerita IG.",
+  },
+  {
+    id: "fb_reels",
+    label: "FB Reels / Cerita",
+    shortLabel: "FB Reels/Cerita",
+    aspect: "9:16",
+    orientationLabel: "Vertikal",
+    defaultDurationSec: 30,
+    defaultSceneCount: 6,
+    recommendedDurations: [30, 60],
+    promptFraming: "vertical portrait 9:16 format for Facebook Reels and Facebook Story, keep main subject centered with clear safe margin for captions",
+    note: "Vertikal 9:16 · otomatis 6 adegan (30 dtk) cocok untuk Reels & Cerita FB.",
   },
   {
     id: "youtube_video",
     label: "YouTube Video",
     shortLabel: "YouTube",
     aspect: "16:9",
-    defaultDurationSec: 180,
-    recommendedDurations: [60, 180, 300, 600, 1200],
-    note: "Layar lebar HD/Full HD, narasi & perpindahan slide sinkron penuh.",
+    orientationLabel: "Lebar",
+    defaultDurationSec: 168,
+    defaultSceneCount: 24,
+    recommendedDurations: [60, 108, 168, 240, 300, 600, 1200],
+    promptFraming: "horizontal widescreen 16:9 landscape format for YouTube video, cinematic wide composition, subject well-balanced with clean bottom space for subtitle",
+    note: "Lebar 16:9 HD/Full HD · otomatis 24 adegan (2 mnt 48 dtk) cocok untuk YouTube.",
+  },
+  {
+    id: "fb_video",
+    label: "Video FB",
+    shortLabel: "Video FB",
+    aspect: "16:9",
+    orientationLabel: "Lebar",
+    defaultDurationSec: 108,
+    defaultSceneCount: 18,
+    recommendedDurations: [60, 108, 168, 240],
+    promptFraming: "horizontal widescreen 16:9 landscape format for Facebook video, vibrant inviting composition, subject centered with clean lower subtitle area",
+    note: "Lebar 16:9 · otomatis 18 adegan (1 mnt 48 dtk) cocok untuk video Facebook.",
   },
   {
     id: "feed_square",
-    label: "Feed / Postingan",
-    shortLabel: "Postingan",
+    label: "Postingan IG / FB",
+    shortLabel: "Post IG/FB",
     aspect: "1:1",
+    orientationLabel: "Kotak",
     defaultDurationSec: 60,
+    defaultSceneCount: 12,
     recommendedDurations: [30, 60],
-    note: "Format kotak rapi untuk postingan Instagram & Facebook.",
+    promptFraming: "square 1:1 format for Instagram and Facebook Feed post, centered balanced composition with clear bottom margin for subtitle",
+    note: "Kotak 1:1 · otomatis 12 adegan (1 mnt) rapi untuk postingan Feed IG & FB.",
   },
 ];
 
 export function getPlatformPreset(id?: TargetPlatform): PlatformPreset {
-  return PLATFORM_PRESETS.find((p) => p.id === id) || PLATFORM_PRESETS[2];
+  return (
+    PLATFORM_PRESETS.find((p) => p.id === id) ||
+    PLATFORM_PRESETS.find((p) => p.id === "youtube_video") ||
+    PLATFORM_PRESETS[0]
+  );
 }
 
 export function getResolutionLabel(quality: ExportQuality, aspect: ExportAspect): string {
@@ -82,6 +149,14 @@ export const DURATION_OPTIONS = [
   { seconds: 1200, label: "20 menit", sceneSec: 10 },
 ] as const;
 
+export const SCENE_COUNT_OPTIONS = [
+  { count: 6, sceneSec: 5, durationSec: 30 },
+  { count: 12, sceneSec: 5, durationSec: 60 },
+  { count: 18, sceneSec: 6, durationSec: 108 },
+  { count: 24, sceneSec: 7, durationSec: 168 },
+  { count: 30, sceneSec: 8, durationSec: 240 },
+] as const;
+
 export interface StoryPlan {
   durationSec: number;
   label: string;
@@ -92,7 +167,36 @@ export interface StoryPlan {
   estimatedSizeMb: number;
 }
 
-export function calculateStoryPlan(durationSec: number): StoryPlan {
+export function calculateStoryPlan(durationSec: number, desiredSceneCount?: number): StoryPlan {
+  if (desiredSceneCount && desiredSceneCount >= 3 && desiredSceneCount <= 180) {
+    const matchedScene = SCENE_COUNT_OPTIONS.find((s) => s.count === desiredSceneCount);
+    const sceneCount = Math.round(desiredSceneCount);
+    const sceneDurationSec = matchedScene
+      ? matchedScene.sceneSec
+      : sceneCount <= 12
+      ? 5
+      : sceneCount <= 18
+      ? 6
+      : sceneCount <= 24
+      ? 7
+      : sceneCount <= 38
+      ? 8
+      : 10;
+    const totalSec = sceneCount * sceneDurationSec;
+    const wordCount = Math.round(totalSec * 2.2);
+    const aiImagesCount = sceneCount + 2;
+    const estimatedSizeMb = Math.max(4, Math.round(totalSec * 0.3));
+    return {
+      durationSec: totalSec,
+      label: formatDurationLabel(totalSec),
+      sceneDurationSec,
+      sceneCount,
+      wordCount,
+      aiImagesCount,
+      estimatedSizeMb,
+    };
+  }
+
   const matched = DURATION_OPTIONS.find((d) => d.seconds === durationSec);
   const sceneDurationSec = matched
     ? matched.sceneSec

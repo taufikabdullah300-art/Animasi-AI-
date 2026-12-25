@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Heart,
   History,
+  ImagePlus,
   Play,
   Search,
   Share2,
@@ -39,6 +40,7 @@ interface LibraryTabProps {
   onToggleFavorite: (story: StoryItem) => void;
   onDelete: (id: string) => void;
   onCreateNew: () => void;
+  onEditScenes?: (story: StoryItem) => void;
 }
 
 function getLocalDateKey(isoDate: string): string {
@@ -86,6 +88,7 @@ export function LibraryTab({
   onToggleFavorite,
   onDelete,
   onCreateNew,
+  onEditScenes,
 }: LibraryTabProps) {
   const [query, setQuery] = useState("");
   const [dateFilter, setDateFilter] = useState("");
@@ -371,6 +374,8 @@ export function LibraryTab({
               <div className="space-y-3">
                 {items.map((story) => {
                   const narratedCount = story.scenes.filter((sc) => Boolean(sc.audioUrl)).length;
+                  const filledImgCount = story.scenes.filter((sc) => Boolean(sc.imageUrl)).length;
+                  const missingImgCount = story.scenes.length - filledImgCount;
                   const platformLabel = story.targetPlatform
                     ? getPlatformPreset(story.targetPlatform).shortLabel
                     : "Video";
@@ -427,6 +432,12 @@ export function LibraryTab({
                               <Volume2 className="h-3.5 w-3.5" />
                               {narratedCount}/{story.scenes.length} suara narator
                             </span>
+                            {missingImgCount > 0 && (
+                              <span className="inline-flex items-center gap-1 font-bold text-[#FF8A3D] tabular-nums">
+                                <ImagePlus className="h-3.5 w-3.5" />
+                                Upload {filledImgCount}/{story.scenes.length} gambar
+                              </span>
+                            )}
                             <span className="truncate text-[#6E5D4E]">
                               Folder: {story.folderLocation || folderSettings.activeFolderPath}/{story.folderName}
                             </span>
@@ -456,6 +467,22 @@ export function LibraryTab({
 
                       {/* Secondary actions */}
                       <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[#33261A]/8 pt-3">
+                        {onEditScenes && (
+                          <button
+                            type="button"
+                            onClick={() => onEditScenes(story)}
+                            className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-[12px] px-3.5 text-[13px] font-bold ${
+                              missingImgCount > 0
+                                ? "bg-[#FF8A3D] text-white hover:bg-[#EA7121]"
+                                : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
+                            }`}
+                          >
+                            <ImagePlus
+                              className={`h-4 w-4 ${missingImgCount > 0 ? "text-white" : "text-[#FF8A3D]"}`}
+                            />
+                            <span>{missingImgCount > 0 ? `Gambar (${filledImgCount}/${story.scenes.length})` : "Gambar"}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onShare(story)}

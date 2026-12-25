@@ -2,7 +2,7 @@ export type AppTab = "beranda" | "buat" | "perpustakaan" | "watermark" | "cara-p
 
 export type AgeGroup = "3-5 tahun" | "6-8 tahun" | "9-12 tahun";
 
-export type ArtStyle = "Kartun 2D" | "Buku Cerita" | "3D Lucu";
+export type ArtStyle = "Kartun 2D" | "Buku Cerita" | "3D Lucu" | "Realistis";
 
 export type EffectType = "awan" | "bintang" | "daun" | "hujan" | "hati" | "none";
 
@@ -10,9 +10,17 @@ export type ExportQuality = "720p" | "1080p";
 
 export type ExportAspect = "16:9" | "9:16" | "1:1";
 
-export type TargetPlatform = "wa_status" | "youtube_shorts" | "youtube_video" | "feed_square";
+export type TargetPlatform =
+  | "wa_status"
+  | "tiktok"
+  | "youtube_shorts"
+  | "ig_reels"
+  | "fb_reels"
+  | "youtube_video"
+  | "fb_video"
+  | "feed_square";
 
-export type ImageSourceMode = "story_svg" | "ai" | "builtin";
+export type ImageSourceMode = "story_svg" | "ai" | "builtin" | "upload";
 
 export type SceneRole = "Pembuka" | "Masalah" | "Usaha" | "Penyelesaian" | "Pesan Moral";
 
@@ -85,6 +93,7 @@ export interface StoryFormDraft {
   mainCharacter: string;
   ageGroup: AgeGroup;
   durationSec: number;
+  desiredSceneCount?: number;
   artStyle: ArtStyle;
   moralMessage: string;
   targetPlatform?: TargetPlatform;

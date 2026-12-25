@@ -7,6 +7,7 @@ import {
   Film,
   FolderDown,
   Image as ImageIcon,
+  ImagePlus,
   Share2,
   Sparkles,
   X,
@@ -47,6 +48,7 @@ interface ShareAndExportModalProps {
   initialMode?: "share" | "export";
   onClose: () => void;
   onStoryUpdated?: (story: StoryItem) => void;
+  onEditScenes?: (story: StoryItem) => void;
 }
 
 export function ShareAndExportModal({
@@ -55,6 +57,7 @@ export function ShareAndExportModal({
   initialMode = "share",
   onClose,
   onStoryUpdated,
+  onEditScenes,
 }: ShareAndExportModalProps) {
   const [activeStory, setActiveStory] = useState<StoryItem>(story);
   useEffect(() => {
@@ -103,7 +106,11 @@ export function ShareAndExportModal({
     !activeStory.isSample &&
     activeStory.imageSourceMode !== "story_svg" &&
     activeStory.imageSourceMode !== "ai" &&
+    activeStory.imageSourceMode !== "upload" &&
     activeStory.characterSheetUrl === APP_ICON_URL;
+
+  const missingUploadCount = activeStory.scenes.filter((sc) => !sc.imageUrl).length;
+  const filledImgCount = activeStory.scenes.length - missingUploadCount;
 
   const missingAudioCount = activeStory.scenes.filter(
     (sc) => !sc.audioUrl && sc.narration?.trim()
@@ -511,8 +518,26 @@ export function ShareAndExportModal({
 
         {mode === "share" ? (
           <div className="space-y-5">
-            {(!activeStory.isSample || missingAudioCount > 0) && !isRendering && (
+            {(!activeStory.isSample || missingAudioCount > 0 || missingUploadCount > 0) && !isRendering && (
               <div className="space-y-2 rounded-[14px] bg-[#6C4CF1]/8 p-3.5 border border-[#6C4CF1]/20">
+                {onEditScenes && !activeStory.isSample && (
+                  <button
+                    type="button"
+                    onClick={() => onEditScenes(activeStory)}
+                    className={`flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] px-4 text-[14px] font-bold ${
+                      activeStory.imageSourceMode === "upload" || missingUploadCount > 0
+                        ? "bg-[#FF8A3D] text-white hover:bg-[#EA7121]"
+                        : "border border-[#6C4CF1]/25 bg-white text-[#6C4CF1] hover:bg-[#6C4CF1]/5"
+                    }`}
+                  >
+                    <ImagePlus className="h-4 w-4 shrink-0" />
+                    <span>
+                      {missingUploadCount > 0
+                        ? `Upload Gambar Adegan (${filledImgCount}/${activeStory.scenes.length})`
+                        : "Upload / Ganti Gambar Adegan"}
+                    </span>
+                  </button>
+                )}
                 {needsStoryArtUpgrade ? (
                   <>
                     <p className="text-[13px] text-[#33261A]">
@@ -596,6 +621,7 @@ export function ShareAndExportModal({
                   { name: "Instagram", color: "bg-pink-600" },
                   { name: "Facebook", color: "bg-blue-600" },
                   { name: "YouTube", color: "bg-red-600" },
+                  { name: "TikTok", color: "bg-[#1F1F1F]" },
                   { name: "Bagikan Lainnya", color: "bg-[#6C4CF1]" },
                 ].map((p) => (
                   <button

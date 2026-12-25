@@ -68,12 +68,33 @@ function getSceneRoleForCount(sceneNumber: number, total: number): string {
       [9, 11, "Penyelesaian"],
       [12, 12, "Pesan Moral"],
     ],
+    18: [
+      [1, 3, "Pembuka"],
+      [4, 6, "Masalah"],
+      [7, 12, "Usaha"],
+      [13, 16, "Penyelesaian"],
+      [17, 18, "Pesan Moral"],
+    ],
     23: [
       [1, 3, "Pembuka"],
       [4, 8, "Masalah"],
       [9, 16, "Usaha"],
       [17, 21, "Penyelesaian"],
       [22, 23, "Pesan Moral"],
+    ],
+    24: [
+      [1, 4, "Pembuka"],
+      [5, 8, "Masalah"],
+      [9, 16, "Usaha"],
+      [17, 21, "Penyelesaian"],
+      [22, 24, "Pesan Moral"],
+    ],
+    30: [
+      [1, 5, "Pembuka"],
+      [6, 10, "Masalah"],
+      [11, 21, "Usaha"],
+      [22, 27, "Penyelesaian"],
+      [28, 30, "Pesan Moral"],
     ],
     38: [
       [1, 6, "Pembuka"],
@@ -112,7 +133,18 @@ function getSceneRoleForCount(sceneNumber: number, total: number): string {
   return "Pesan Moral";
 }
 
-function getDurationPlan(durationSec: number) {
+function getDurationPlan(durationSec: number, desiredSceneCount?: number) {
+  const customScenes = Number(desiredSceneCount);
+  if (Number.isFinite(customScenes) && customScenes >= 3 && customScenes <= 180) {
+    const sceneCount = Math.round(customScenes);
+    const sceneDurationSec =
+      sceneCount <= 12 ? 5 : sceneCount <= 18 ? 6 : sceneCount <= 24 ? 7 : sceneCount <= 38 ? 8 : 10;
+    const sec = sceneCount * sceneDurationSec;
+    const totalWords = Math.round(sec * 2.2);
+    const wordsPerScene = Math.max(8, Math.round(totalWords / sceneCount));
+    return { durationSec: sec, sceneDurationSec, sceneCount, totalWords, wordsPerScene };
+  }
+
   const sec = Number(durationSec) || 30;
   let sceneDurationSec = 5;
   if (sec <= 60) sceneDurationSec = 5;
@@ -170,6 +202,116 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+app.post("/api/ai/prompt-idea", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "API_KEY_INVALID",
+        message: "Kunci Gemini API belum diatur di server (Settings > Secrets).",
+      });
+      return;
+    }
+
+    const { promptIdea, ageGroup, sceneCount, targetPlatform, targetAspect } = req.body ?? {};
+    const cleanPrompt = String(promptIdea ?? "").trim().slice(0, 400);
+    const cleanAge = String(ageGroup ?? "6-8 tahun").trim();
+    const targetScenes = Math.max(6, Math.min(30, Number(sceneCount) || 6));
+    const cleanPlatform = String(targetPlatform ?? "wa_status").trim();
+    const cleanAspect = String(targetAspect ?? "9:16").trim();
+    const platformLabelMap: Record<string, string> = {
+      wa_status: "Status WhatsApp",
+      tiktok: "TikTok",
+      youtube_shorts: "YouTube Shorts",
+      ig_reels: "Instagram Reels / Cerita IG",
+      fb_reels: "Facebook Reels / Cerita FB",
+      youtube_video: "YouTube Video",
+      fb_video: "Video Facebook",
+      feed_square: "Postingan Feed IG / FB",
+    };
+    const platformName = platformLabelMap[cleanPlatform] || "Video Anak";
+
+    const userInput = cleanPrompt
+      ? [
+          `Pengguna menulis ide/prompt bebas berikut:`,
+          `"${cleanPrompt}"`,
+          `Target upload: ${platformName} (skala ${cleanAspect}).`,
+          `Kembangkan menjadi 1 konsep cerita anak Indonesia yang SANGAT menarik, seru, lucu, menyentuh, dan aman untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName}.`,
+        ].join("\n")
+      : `Ciptakan 1 ide cerita dongeng anak Indonesia yang segar, unik, seru, dan penuh imajinasi untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName} (skala ${cleanAspect}). Jangan mengulang cerita klasik yang membosankan.`;
+
+    const models = ["gemini-helium", "gemini-3.5-flash-lite"];
+    let interaction;
+    let lastErr: unknown = null;
+    for (let i = 0; i < models.length; i++) {
+      try {
+        interaction = await ai.interactions.create({
+          model: models[i],
+          input: `${userInput}\nATURAN: Dilarang keras kekerasan sadis, darah, kata kasar, horor menakutkan, atau hal dewasa. Tulis dalam Bahasa Indonesia sederhana dan menarik.`,
+          system_instruction:
+            "Anda adalah kreator dongeng anak Indonesia yang jago membuat judul menarik dan ide cerita seru yang bikin anak betah menonton. Balas HANYA JSON valid sesuai skema.",
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                title: {
+                  type: "string",
+                  description: "Catchy, heartwarming Indonesian children story title (5-12 words).",
+                },
+                mainCharacter: {
+                  type: "string",
+                  description: "Main character name and vivid consistent physical traits in Indonesian (e.g. Miko si kucing kampung oranye berbulu halus dengan syal biru).",
+                },
+                synopsis: {
+                  type: "string",
+                  description: "Exciting 2-sentence story teaser/synopsis in Indonesian.",
+                },
+                moralMessage: {
+                  type: "string",
+                  description: "Warm 1-sentence moral message in Indonesian.",
+                },
+              },
+              required: ["title", "mainCharacter", "synopsis", "moralMessage"],
+            },
+          },
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (i < models.length - 1 && (msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted"))) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!interaction?.output_text) {
+      throw lastErr || new Error("Respons ide cerita kosong.");
+    }
+
+    const parsed = JSON.parse(interaction.output_text.trim()) as {
+      title: string;
+      mainCharacter: string;
+      synopsis: string;
+      moralMessage: string;
+    };
+
+    res.json({
+      title: String(parsed.title || "").trim(),
+      mainCharacter: String(parsed.mainCharacter || "").trim(),
+      synopsis: String(parsed.synopsis || "").trim(),
+      moralMessage: String(parsed.moralMessage || "").trim(),
+    });
+  } catch (err) {
+    const mapped = mapGeminiError(err, "ide prompt AI");
+    res.status(mapped.status).json({ code: mapped.code, message: mapped.message });
+  }
+});
+
 app.post("/api/ai/story", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -185,6 +327,7 @@ app.post("/api/ai/story", async (req, res) => {
       mainCharacter,
       ageGroup,
       durationSec,
+      desiredSceneCount,
       artStyle,
       moralMessage,
       targetPlatform,
@@ -196,14 +339,22 @@ app.post("/api/ai/story", async (req, res) => {
     const cleanStyle = String(artStyle ?? "Kartun 2D").trim();
     const cleanMoral = String(moralMessage ?? "").trim().slice(0, 200);
     const cleanPlatform = String(targetPlatform ?? "").trim();
-    const cleanAspect = String(targetAspect ?? (cleanPlatform === "wa_status" || cleanPlatform === "youtube_shorts" ? "9:16" : cleanPlatform === "feed_square" ? "1:1" : "16:9")).trim();
+    const isVerticalPlatform =
+      cleanPlatform === "wa_status" ||
+      cleanPlatform === "tiktok" ||
+      cleanPlatform === "youtube_shorts" ||
+      cleanPlatform === "ig_reels" ||
+      cleanPlatform === "fb_reels";
+    const cleanAspect = String(
+      targetAspect ?? (isVerticalPlatform ? "9:16" : cleanPlatform === "feed_square" ? "1:1" : "16:9")
+    ).trim();
 
     if (!cleanTitle || !cleanChar) {
       res.status(400).json({ message: "Judul cerita dan karakter utama wajib diisi." });
       return;
     }
 
-    const plan = getDurationPlan(Number(durationSec));
+    const plan = getDurationPlan(Number(durationSec), Number(desiredSceneCount));
     const exactSceneSec = Number((plan.durationSec / plan.sceneCount).toFixed(2));
     let remainingSec = plan.durationSec;
     const slots: SceneSlot[] = Array.from({ length: plan.sceneCount }, (_, idx) => {
@@ -218,14 +369,19 @@ app.post("/api/ai/story", async (req, res) => {
       };
     });
 
+    const platformGuideMap: Record<string, string> = {
+      wa_status: `Target platform: Status WhatsApp (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+      tiktok: `Target platform: TikTok (vertikal ${cleanAspect}, pembuka langsung menarik, TEPAT ${plan.durationSec} detik total).`,
+      youtube_shorts: `Target platform: YouTube Shorts (vertikal ${cleanAspect}, alur cepat dan seru, TEPAT ${plan.durationSec} detik total).`,
+      ig_reels: `Target platform: Instagram Reels / Cerita IG (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+      fb_reels: `Target platform: Facebook Reels / Cerita FB (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+      fb_video: `Target platform: Video Facebook (layar lebar ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+      feed_square: `Target platform: Postingan Feed IG/FB (kotak ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+      youtube_video: `Target platform: Video YouTube (layar lebar ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`,
+    };
     const platformGuide =
-      cleanPlatform === "wa_status"
-        ? `Target platform: Status WhatsApp (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
-        : cleanPlatform === "youtube_shorts"
-        ? `Target platform: YouTube Shorts / Reels (vertikal ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
-        : cleanPlatform === "feed_square"
-        ? `Target platform: Postingan Feed IG/FB (kotak ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`
-        : `Target platform: Video YouTube (layar lebar ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`;
+      platformGuideMap[cleanPlatform] ||
+      `Target platform: Video YouTube (layar lebar ${cleanAspect}, TEPAT ${plan.durationSec} detik total).`;
 
     const batchSize = plan.sceneCount <= 23 ? plan.sceneCount : 20;
     const allScenes: Array<{
@@ -245,7 +401,9 @@ app.post("/api/ai/story", async (req, res) => {
     let youtubeDescription = "";
 
     const styleDesc =
-      cleanStyle === "Buku Cerita"
+      cleanStyle === "Realistis"
+        ? "photorealistic cinematic natural photography, real fur/skin texture and lifelike natural anatomy, warm soft sunlight, DSLR 50mm lens, shallow depth of field, NO cartoon"
+        : cleanStyle === "Buku Cerita"
         ? "warm classic illustrated watercolor & ink children's picture book style, soft textures, expressive storybook characters"
         : cleanStyle === "3D Lucu"
         ? "cute clean stylized 3D animated movie frame look, soft cinematic lighting, big expressive friendly eyes, rounded shapes"

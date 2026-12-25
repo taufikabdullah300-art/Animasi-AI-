@@ -49,6 +49,7 @@ import { CaraPakaiTab } from "./components/CaraPakaiTab";
 import { TentangTab } from "./components/TentangTab";
 import { StoryPlayerModal } from "./components/StoryPlayerModal";
 import { ShareAndExportModal } from "./components/ShareAndExportModal";
+import { SceneImagesEditorModal } from "./components/SceneImagesEditorModal";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 
 const NAV_TABS: Array<{ id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -81,6 +82,8 @@ export default function App() {
   const [shareModal, setShareModal] = useState<{ story: StoryItem; mode: "share" | "export" } | null>(
     null
   );
+  const [editingScenesStory, setEditingScenesStory] = useState<StoryItem | null>(null);
+  const [lastEditedStory, setLastEditedStory] = useState<StoryItem | null>(null);
 
   useEffect(() => {
     getAllStories().then(setStories);
@@ -418,6 +421,7 @@ export default function App() {
             folderSettings={folderSettings}
             watermarkSettings={watermarkSettings}
             existingFolderNames={existingFolderNames}
+            syncedStory={lastEditedStory}
             onOpenWatermark={() => setActiveTab("watermark")}
             onChangeMasterFolder={handleChangeMasterFolder}
             onStoryCreated={async () => {
@@ -425,6 +429,7 @@ export default function App() {
             }}
             onPlayStory={(story) => setPlayingStory(story)}
             onSaveStory={(story) => setShareModal({ story, mode: "export" })}
+            onEditScenes={(story) => setEditingScenesStory(story)}
           />
         </div>
 
@@ -440,6 +445,7 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onDelete={handleDeleteStory}
             onCreateNew={() => setActiveTab("buat")}
+            onEditScenes={(story) => setEditingScenesStory(story)}
           />
         )}
 
@@ -532,7 +538,32 @@ export default function App() {
           onClose={() => setShareModal(null)}
           onStoryUpdated={(updated) => {
             setShareModal((prev) => (prev ? { ...prev, story: updated } : null));
+            setLastEditedStory(updated);
             void refreshStories();
+          }}
+          onEditScenes={(story) => {
+            setShareModal(null);
+            setEditingScenesStory(story);
+          }}
+        />
+      )}
+
+      {editingScenesStory && (
+        <SceneImagesEditorModal
+          story={editingScenesStory}
+          onClose={() => setEditingScenesStory(null)}
+          onStoryUpdated={async (updated) => {
+            setEditingScenesStory(updated);
+            setLastEditedStory(updated);
+            await refreshStories();
+          }}
+          onPlay={(story) => {
+            setEditingScenesStory(null);
+            setPlayingStory(story);
+          }}
+          onExport={(story) => {
+            setEditingScenesStory(null);
+            setShareModal({ story, mode: "export" });
           }}
         />
       )}
