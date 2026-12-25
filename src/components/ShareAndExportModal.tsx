@@ -67,10 +67,12 @@ export function ShareAndExportModal({
     story.targetPlatform === "wa_status" || (initialAspect === "9:16" && story.durationSec <= 30)
   );
   const [isRendering, setIsRendering] = useState(false);
+  const [isFillingVoice, setIsFillingVoice] = useState(false);
   const [renderPercent, setRenderPercent] = useState(0);
   const [renderLabel, setRenderLabel] = useState("");
   const [statusNote, setStatusNote] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const voiceAbortRef = useRef<AbortController | null>(null);
   const videoCacheRef = useRef<{
     key: string;
     result: {
@@ -110,31 +112,46 @@ export function ShareAndExportModal({
   }> => {
     let workingStory = activeStory;
 
-    // Auto-fill missing narration audio for slide 2+ (including previously saved stories!)
+    // Fast optional fill for missing narration audio — strict timeout & skip button so saving NEVER hangs at 2%!
     if (
       navigator.onLine &&
       workingStory.scenes.some((sc) => !sc.audioUrl && sc.narration?.trim())
     ) {
-      setRenderPercent(2);
-      setRenderLabel("Memeriksa & melengkapi suara narator semua adegan...");
-      const filled = await fillMissingStoryNarration(
-        getStoryApiBase(),
-        workingStory,
-        (pct, lbl) => {
-          setRenderPercent(Math.max(2, Math.round(pct * 0.14)));
-          setRenderLabel(lbl);
-        },
-        () => signal.aborted
-      );
-      if (signal.aborted) {
-        throw new Error("Render dibatalkan oleh pengguna.");
-      }
-      if (filled.filledCount > 0) {
-        workingStory = filled.story;
-        setActiveStory(workingStory);
-        await saveStory(workingStory);
-        onStoryUpdated?.(workingStory);
-        videoCacheRef.current = null;
+      const voiceAc = new AbortController();
+      voiceAbortRef.current = voiceAc;
+      setIsFillingVoice(true);
+      setRenderPercent(3);
+      setRenderLabel("Melengkapi suara narator (cepat)...");
+      try {
+        const filled = await fillMissingStoryNarration(
+          getStoryApiBase(),
+          workingStory,
+          (pct, lbl) => {
+            setRenderPercent(Math.max(3, Math.round(pct * 0.14)));
+            setRenderLabel(lbl);
+          },
+          () => signal.aborted || voiceAc.signal.aborted,
+          {
+            signal: voiceAc.signal,
+            timeoutMs: 8000,
+            maxRetry: 0,
+            gapMs: 350,
+            maxConsecutiveFailures: 1,
+          }
+        );
+        if (signal.aborted) {
+          throw new Error("Render dibatalkan oleh pengguna.");
+        }
+        if (filled.filledCount > 0) {
+          workingStory = filled.story;
+          setActiveStory(workingStory);
+          await saveStory(workingStory);
+          onStoryUpdated?.(workingStory);
+          videoCacheRef.current = null;
+        }
+      } finally {
+        setIsFillingVoice(false);
+        voiceAbortRef.current = null;
       }
     }
 
@@ -447,10 +464,22 @@ export function ShareAndExportModal({
                 style={{ width: `${renderPercent}%` }}
               />
             </div>
+            {isFillingVoice && (
+              <button
+                type="button"
+                onClick={() => voiceAbortRef.current?.abort()}
+                className="mt-1 flex min-h-[44px] w-full items-center justify-center rounded-[12px] bg-[#6C4CF1] px-3 text-[13px] font-bold text-white hover:bg-[#5436D6]"
+              >
+                Lewati &amp; Render MP4 Sekarang
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => abortRef.current?.abort()}
-              className="mt-2 flex min-h-[46px] w-full items-center justify-center rounded-[12px] border border-red-200 bg-white text-[14px] font-bold text-red-700"
+              onClick={() => {
+                voiceAbortRef.current?.abort();
+                abortRef.current?.abort();
+              }}
+              className="mt-1 flex min-h-[46px] w-full items-center justify-center rounded-[12px] border border-red-200 bg-white text-[14px] font-bold text-red-700"
             >
               Batal Render
             </button>

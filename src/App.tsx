@@ -306,6 +306,7 @@ export default function App() {
               await refreshStories();
             }}
             onPlayStory={(story) => setPlayingStory(story)}
+            onSaveStory={(story) => setShareModal({ story, mode: "export" })}
           />
         )}
 

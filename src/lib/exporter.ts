@@ -141,7 +141,14 @@ async function fetchImageAsDataUrl(url?: string): Promise<string | null> {
   }
 }
 
-async function dataUrlToJpegBlob(dataUrl: string, quality = 0.92): Promise<Blob> {
+async function dataUrlToJpegBlob(dataUrl: string, quality = 0.9): Promise<Blob> {
+  // Skip slow canvas re-encoding when the image is already a JPEG data URL
+  if (dataUrl.startsWith("data:image/jpeg")) {
+    const buf = dataUrlToArrayBuffer(dataUrl);
+    if (buf && buf.byteLength > 0) {
+      return new Blob([buf], { type: "image/jpeg" });
+    }
+  }
   return await new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -867,7 +874,7 @@ async function renderStoryVideoMp4WebCodecs(options: {
         }
 
         frameIndex++;
-        if (f % 4 === 0) {
+        if (f % 6 === 0) {
           const pct = Math.min(92, 10 + Math.round((frameIndex / totalFrames) * 82));
           onProgress?.(pct, `Merender video MP4 adegan ${sIdx + 1} dari ${story.scenes.length}...`);
           await new Promise((r) => setTimeout(r, 0));
@@ -962,8 +969,8 @@ export async function renderStoryVideoBlob(options: {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas video tidak tersedia di peramban ini.");
 
-  const fps = 24;
-  const bitrate = quality === "1080p" ? 3_800_000 : 2_000_000;
+  const fps = 20;
+  const bitrate = quality === "1080p" ? 2_800_000 : 1_600_000;
 
   // Decode recorded narration audio first so slide timings never cut off speech
   onProgress?.(3, "Menyelaraskan durasi slide & narasi...");
@@ -1310,4 +1317,96 @@ export async function exportStoryFolderZip(options: {
   const zipBlob = await zip.generateAsync({ type: "blob" });
   triggerDownload(zipBlob, `${folder}.zip`);
   return `Folder ${folder}.zip berhasil diunduh`;
+}
+
+export async function saveStoryPartsToMasterFolder(
+  story: StoryItem,
+  onProgress?: (label: string) => void
+): Promise<number> {
+  const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt);
+  let savedCount = 0;
+
+  // Fast write of every story part into MasterFolder/<folder>/ on Android APK
+  if (isNativeAndroid()) {
+    onProgress?.(`Menyimpan file cerita ke folder ${folder}...`);
+    const txtBlob = new Blob([generateTxtContent(story)], { type: "text/plain" });
+    const srtBlob = new Blob([generateSrtContent(story)], { type: "application/x-subrip" });
+    if (await nativeSaveFile(folder, "cerita.txt", txtBlob, "text/plain")) savedCount++;
+    if (await nativeSaveFile(folder, "subtitle.srt", srtBlob, "application/x-subrip")) savedCount++;
+
+    const coverData = await fetchImageAsDataUrl(story.coverUrl);
+    if (coverData) {
+      if (await nativeSaveFile(folder, "sampul.jpg", await dataUrlToJpegBlob(coverData), "image/jpeg")) {
+        savedCount++;
+      }
+    }
+
+    for (const sc of story.scenes) {
+      const imgData = await fetchImageAsDataUrl(sc.imageUrl);
+      if (imgData) {
+        const ok = await nativeSaveFile(
+          folder,
+          `adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
+          await dataUrlToJpegBlob(imgData),
+          "image/jpeg"
+        );
+        if (ok) savedCount++;
+      }
+      if (sc.audioUrl?.startsWith("data:audio/")) {
+        const buf = dataUrlToArrayBuffer(sc.audioUrl);
+        if (buf && buf.byteLength > 0) {
+          const ok = await nativeSaveFile(
+            folder,
+            `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
+            new Blob([buf], { type: "audio/wav" }),
+            "audio/wav"
+          );
+          if (ok) savedCount++;
+        }
+      }
+    }
+    return savedCount;
+  }
+
+  // On desktop Chromium, write straight into the granted Master Folder handle if available
+  try {
+    const handle = await getDirectoryHandle();
+    if (handle) {
+      const perm = await (
+        handle as unknown as { queryPermission?: (o: { mode: string }) => Promise<string> }
+      ).queryPermission?.({ mode: "readwrite" });
+      if (perm === "granted") {
+        const subDir = await handle.getDirectoryHandle(folder, { create: true });
+        const writePart = async (name: string, blob: Blob) => {
+          const fh = await subDir.getFileHandle(name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(blob);
+          await w.close();
+          savedCount++;
+        };
+        await writePart("cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }));
+        await writePart("subtitle.srt", new Blob([generateSrtContent(story)], { type: "application/x-subrip" }));
+        const coverData = await fetchImageAsDataUrl(story.coverUrl);
+        if (coverData) await writePart("sampul.jpg", await dataUrlToJpegBlob(coverData));
+        for (const sc of story.scenes) {
+          const imgData = await fetchImageAsDataUrl(sc.imageUrl);
+          if (imgData) {
+            await writePart(`adegan_${String(sc.sceneNumber).padStart(2, "0")}.jpg`, await dataUrlToJpegBlob(imgData));
+          }
+          if (sc.audioUrl?.startsWith("data:audio/")) {
+            const buf = dataUrlToArrayBuffer(sc.audioUrl);
+            if (buf && buf.byteLength > 0) {
+              await writePart(
+                `narator_adegan_${String(sc.sceneNumber).padStart(2, "0")}.wav`,
+                new Blob([buf], { type: "audio/wav" })
+              );
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore if browser doesn't support File System Access API
+  }
+  return savedCount;
 }

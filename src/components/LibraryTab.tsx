@@ -216,9 +216,12 @@ export function LibraryTab({
             <Folder className="h-6 w-6" />
           </div>
           <div className="min-w-0">
-            <p className="text-[13px] font-bold text-[#6E5D4E]">Folder Penyimpanan Aktif</p>
+            <p className="text-[13px] font-bold text-[#6E5D4E]">Folder Master Aktif</p>
             <p className="truncate text-[15px] font-bold text-[#33261A]">
               {folderSettings.activeFolderPath}
+            </p>
+            <p className="text-[12px] text-[#6E5D4E]">
+              Setiap cerita baru otomatis membuat subfolder sendiri di dalam Folder Master ini.
             </p>
           </div>
         </div>
@@ -228,7 +231,7 @@ export function LibraryTab({
           className="flex min-h-[48px] items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-[#FFF8EC] px-4 text-[14px] font-bold text-[#6C4CF1] hover:bg-[#6C4CF1]/8"
         >
           <FolderOpen className="h-4 w-4" />
-          <span>Ganti Folder</span>
+          <span>Ganti Folder Master</span>
         </button>
       </div>
 

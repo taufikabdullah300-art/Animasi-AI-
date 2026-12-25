@@ -352,10 +352,12 @@ jobs:
                       }
                   }
 
-                  private void deleteExistingSafDoc(Uri treeUri, String treeDocId, String displayName) {
+                  private final Map<String, Uri> safSubfolderCache = new HashMap<>();
+
+                  private void deleteExistingSafDoc(Uri treeUri, String parentDocId, String displayName) {
                       Cursor cursor = null;
                       try {
-                          Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+                          Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
                           String[] projection = new String[] {
                               DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                               DocumentsContract.Document.COLUMN_DISPLAY_NAME
@@ -379,22 +381,88 @@ jobs:
                       }
                   }
 
+                  private Uri findOrCreateSafSubfolder(Uri treeUri, String treeDocId, String folderName) {
+                      String cacheKey = treeUri.toString() + "::" + folderName;
+                      synchronized (safSubfolderCache) {
+                          Uri cached = safSubfolderCache.get(cacheKey);
+                          if (cached != null) return cached;
+                      }
+
+                      // 1. Check if subfolder already exists inside Master Folder
+                      Cursor cursor = null;
+                      try {
+                          Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+                          String[] projection = new String[] {
+                              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                              DocumentsContract.Document.COLUMN_MIME_TYPE
+                          };
+                          cursor = getContentResolver().query(childrenUri, projection, null, null, null);
+                          if (cursor != null) {
+                              while (cursor.moveToNext()) {
+                                  String docId = cursor.getString(0);
+                                  String name = cursor.getString(1);
+                                  String mime = cursor.getString(2);
+                                  if (folderName.equals(name) && DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                                      Uri foundUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                                      synchronized (safSubfolderCache) {
+                                          safSubfolderCache.put(cacheKey, foundUri);
+                                      }
+                                      return foundUri;
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (cursor != null) cursor.close();
+                      }
+
+                      // 2. Otherwise automatically create the new story subfolder inside Master Folder
+                      try {
+                          Uri rootParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
+                          Uri created = DocumentsContract.createDocument(
+                              getContentResolver(),
+                              rootParentUri,
+                              DocumentsContract.Document.MIME_TYPE_DIR,
+                              folderName
+                          );
+                          if (created != null) {
+                              synchronized (safSubfolderCache) {
+                                  safSubfolderCache.put(cacheKey, created);
+                              }
+                              return created;
+                          }
+                      } catch (Exception ignored) {}
+                      return null;
+                  }
+
                   private boolean writeStreamToDestination(String folderName, String fileName, String mimeType, InputStream in) {
                       try {
                           String safeFolder = (folderName == null || folderName.isEmpty()) ? "Dongeng" : folderName.replaceAll("[^a-zA-Z0-9_\\-]", "_");
                           String safeMime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
                           byte[] buffer = new byte[8192];
 
-                          // 1. Save into SAF user-selected folder if available (replacing duplicate name)
+                          // 1. Save neatly inside Master Folder -> <safeFolder>/<fileName> (auto-creating subfolder!)
                           SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                           String savedTree = prefs.getString(KEY_TREE_URI, "");
                           if (!savedTree.isEmpty()) {
                               try {
                                   Uri treeUri = Uri.parse(savedTree);
                                   String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                                  Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
-                                  String targetName = safeFolder + "_" + fileName;
-                                  deleteExistingSafDoc(treeUri, treeDocId, targetName);
+                                  Uri subFolderUri = findOrCreateSafSubfolder(treeUri, treeDocId, safeFolder);
+                                  Uri parentUri;
+                                  String parentDocId;
+                                  String targetName;
+                                  if (subFolderUri != null) {
+                                      parentUri = subFolderUri;
+                                      parentDocId = DocumentsContract.getDocumentId(subFolderUri);
+                                      targetName = fileName;
+                                  } else {
+                                      parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
+                                      parentDocId = treeDocId;
+                                      targetName = safeFolder + "_" + fileName;
+                                  }
+                                  deleteExistingSafDoc(treeUri, parentDocId, targetName);
                                   Uri docUri = DocumentsContract.createDocument(getContentResolver(), parentUri, safeMime, targetName);
                                   if (docUri != null) {
                                       try (OutputStream os = getContentResolver().openOutputStream(docUri)) {
@@ -408,7 +476,12 @@ jobs:
                                           }
                                       }
                                   }
-                              } catch (Exception ignored) {}
+                              } catch (Exception ignored) {
+                                  // Invalidate cache if folder was manually deleted in File Manager
+                                  synchronized (safSubfolderCache) {
+                                      safSubfolderCache.remove(savedTree + "::" + safeFolder);
+                                  }
+                              }
                           }
 
                           // 2. Fallback automatic MediaStore (Android 10+)

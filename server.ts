@@ -705,7 +705,7 @@ app.post("/api/ai/tts", async (req, res) => {
           raw.includes("503") ||
           raw.includes("500");
         if (attempt === 0 && transient) {
-          await new Promise((r) => setTimeout(r, 1800));
+          await new Promise((r) => setTimeout(r, 900));
           continue;
         }
         throw err;

@@ -16,8 +16,46 @@ export function getStoryApiBase(): string {
   return isNativeAndroid() ? DEFAULT_PUBLISHED_URL : "";
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 export function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer | null {
@@ -76,7 +114,7 @@ export async function rasterizeSvgToJpegDataUrl(
         ctx.fillStyle = "#FFF8EC";
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL("image/jpeg", 0.9));
+        resolve(canvas.toDataURL("image/jpeg", 0.88));
       } catch (err) {
         reject(err instanceof Error ? err : new Error("Gagal meraster ilustrasi SVG."));
       }
@@ -99,10 +137,10 @@ export function createFallbackSceneDataUrl(params: {
   if (!ctx) return "";
 
   const palettes: Array<[string, string, string, string]> = [
-    ["#6FC3FF", "#D9F1FF", "#4E9F58", "#2E6F38"], // cheerful morning
-    ["#FFB56B", "#FFE7B8", "#5E8F4E", "#3B6633"], // warm afternoon adventure
-    ["#8B6CE8", "#FFD1A9", "#4A725A", "#2C4B3B"], // golden sunset
-    ["#2B3478", "#6C4CF1", "#2D4759", "#1B2E3C"], // calm starry night
+    ["#6FC3FF", "#D9F1FF", "#4E9F58", "#2E6F38"],
+    ["#FFB56B", "#FFE7B8", "#5E8F4E", "#3B6633"],
+    ["#8B6CE8", "#FFD1A9", "#4A725A", "#2C4B3B"],
+    ["#2B3478", "#6C4CF1", "#2D4759", "#1B2E3C"],
   ];
   const idx = params.effectType === "bintang" ? 3 : (params.sceneNumber - 1) % palettes.length;
   const [skyTop, skyBot, hillFar, hillNear] = palettes[idx];
@@ -113,7 +151,6 @@ export function createFallbackSceneDataUrl(params: {
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, width, height);
 
-  // Sun or moon
   const orbX = width * (0.2 + ((params.sceneNumber * 19) % 60) / 100);
   const orbY = height * 0.22;
   const orbR = Math.min(width, height) * 0.085;
@@ -122,7 +159,6 @@ export function createFallbackSceneDataUrl(params: {
   ctx.arc(orbX, orbY, orbR, 0, Math.PI * 2);
   ctx.fill();
 
-  // Layered rolling hills
   ctx.fillStyle = hillFar;
   ctx.beginPath();
   ctx.moveTo(0, height * 0.68);
@@ -143,7 +179,6 @@ export function createFallbackSceneDataUrl(params: {
   ctx.closePath();
   ctx.fill();
 
-  // Soft decorative clouds or stars
   if (idx === 3) {
     for (let i = 0; i < 14; i++) {
       const sx = ((i * 197 + params.sceneNumber * 43) % 92 + 4) * (width / 100);
@@ -167,7 +202,7 @@ export function createFallbackSceneDataUrl(params: {
     }
   }
 
-  return canvas.toDataURL("image/jpeg", 0.85);
+  return canvas.toDataURL("image/jpeg", 0.84);
 }
 
 export interface SceneSvgRequest {
@@ -187,20 +222,38 @@ export async function fetchSceneSvgAsImage(
   apiBase: string,
   payload: SceneSvgRequest,
   targetAspect: ExportAspect,
-  maxRetry = 1
+  maxRetry = 1,
+  signal?: AbortSignal
 ): Promise<{ dataUrl: string; usedFallback: boolean; fatalAuthError: boolean }> {
   const { width, height } = getAspectDimensions(targetAspect);
 
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
-    try {
-      const res = await fetch(`${apiBase}/api/ai/scene-svg`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...payload,
-          aspectRatio: targetAspect,
+    if (signal?.aborted) {
+      return {
+        dataUrl: createFallbackSceneDataUrl({
+          aspect: targetAspect,
+          sceneNumber: payload.sceneNumber,
+          effectType: payload.effectType,
         }),
-      });
+        usedFallback: true,
+        fatalAuthError: false,
+      };
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase}/api/ai/scene-svg`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...payload,
+            aspectRatio: targetAspect,
+          }),
+        },
+        14000,
+        signal
+      );
 
       if (res.status === 403) {
         return {
@@ -228,13 +281,14 @@ export async function fetchSceneSvgAsImage(
 
       const retryable = res.status === 429 || res.status >= 500;
       if (attempt < maxRetry && retryable) {
-        await delay(1300 * (attempt + 1));
+        await delay(800 * (attempt + 1), signal);
         continue;
       }
       if (!retryable) break;
     } catch {
+      if (signal?.aborted) break;
       if (attempt < maxRetry) {
-        await delay(1200 * (attempt + 1));
+        await delay(700 * (attempt + 1), signal);
         continue;
       }
     }
@@ -254,19 +308,27 @@ export async function fetchSceneSvgAsImage(
 export async function fetchTtsWithRetry(
   apiBase: string,
   text: string,
-  maxRetry = 2
+  maxRetry = 1,
+  timeoutMs = 10000,
+  signal?: AbortSignal
 ): Promise<{ dataUrl: string | null; fatalAuthError: boolean }> {
   const cleanText = text.trim();
-  if (!cleanText) return { dataUrl: null, fatalAuthError: false };
+  if (!cleanText || signal?.aborted) return { dataUrl: null, fatalAuthError: false };
 
-  const retryDelays = [1600, 3000];
+  const retryDelays = [900, 1500];
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
+    if (signal?.aborted) return { dataUrl: null, fatalAuthError: false };
     try {
-      const res = await fetch(`${apiBase}/api/ai/tts`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: cleanText }),
-      });
+      const res = await fetchWithTimeout(
+        `${apiBase}/api/ai/tts`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: cleanText }),
+        },
+        timeoutMs,
+        signal
+      );
 
       if (res.status === 403) {
         return { dataUrl: null, fatalAuthError: true };
@@ -281,13 +343,14 @@ export async function fetchTtsWithRetry(
 
       const retryable = res.status === 429 || res.status >= 500;
       if (attempt < maxRetry && retryable) {
-        await delay(retryDelays[attempt] ?? 2500);
+        await delay(retryDelays[attempt] ?? 1200, signal);
         continue;
       }
       if (!retryable) break;
     } catch {
+      if (signal?.aborted) return { dataUrl: null, fatalAuthError: false };
       if (attempt < maxRetry) {
-        await delay(retryDelays[attempt] ?? 2000);
+        await delay(retryDelays[attempt] ?? 900, signal);
         continue;
       }
     }
@@ -300,7 +363,14 @@ export async function fillMissingStoryNarration(
   apiBase: string,
   story: StoryItem,
   onProgress?: (percent: number, label: string) => void,
-  shouldCancel?: () => boolean
+  shouldCancel?: () => boolean,
+  options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxRetry?: number;
+    gapMs?: number;
+    maxConsecutiveFailures?: number;
+  }
 ): Promise<{
   story: StoryItem;
   filledCount: number;
@@ -315,30 +385,51 @@ export async function fillMissingStoryNarration(
     return { story, filledCount: 0, missingCount: 0, fatalAuthError: false };
   }
 
+  const signal = options?.signal;
+  const timeoutMs = options?.timeoutMs ?? 10000;
+  const maxRetry = options?.maxRetry ?? 1;
+  const gapMs = options?.gapMs ?? 550;
+  const maxConsecutiveFailures = options?.maxConsecutiveFailures ?? 2;
+
   const nextScenes = [...story.scenes];
   let filledCount = 0;
+  let consecutiveFailures = 0;
   let fatalAuthError = false;
 
   for (let k = 0; k < missingIndices.length; k++) {
-    if (shouldCancel?.()) break;
+    if (shouldCancel?.() || signal?.aborted) break;
     const i = missingIndices[k];
     const pct = Math.round(((k + 1) / missingIndices.length) * 100);
     onProgress?.(
       Math.max(5, Math.min(98, pct)),
-      `Melengkapi suara narator adegan ${i + 1} dari ${story.scenes.length}...`
+      `Suara narator adegan ${i + 1}/${story.scenes.length}...`
     );
 
-    if (k > 0) {
-      await delay(1200);
+    if (k > 0 && gapMs > 0) {
+      await delay(gapMs, signal);
+      if (shouldCancel?.() || signal?.aborted) break;
     }
 
-    const res = await fetchTtsWithRetry(apiBase, nextScenes[i].narration, 2);
+    const res = await fetchTtsWithRetry(
+      apiBase,
+      nextScenes[i].narration,
+      maxRetry,
+      timeoutMs,
+      signal
+    );
     if (res.dataUrl) {
       nextScenes[i] = { ...nextScenes[i], audioUrl: res.dataUrl };
       filledCount++;
+      consecutiveFailures = 0;
     } else if (res.fatalAuthError) {
       fatalAuthError = true;
       break;
+    } else {
+      consecutiveFailures++;
+      // Bail out fast if server TTS is unreachable or timing out so saving never hangs!
+      if (consecutiveFailures >= maxConsecutiveFailures) {
+        break;
+      }
     }
   }
 
@@ -354,81 +445,146 @@ export async function fillMissingStoryNarration(
   };
 }
 
+export async function generateScenesSvgParallel(options: {
+  apiBase: string;
+  title: string;
+  mainCharacter: string;
+  characterAppearance?: string;
+  artStyle: ArtStyle;
+  scenes: SceneItem[];
+  targetAspect: ExportAspect;
+  concurrency?: number;
+  signal?: AbortSignal;
+  shouldCancel?: () => boolean;
+  onProgress?: (completed: number, total: number, currentSceneNum: number) => void;
+}): Promise<{
+  scenes: SceneItem[];
+  generatedCount: number;
+  fallbackCount: number;
+  fatalAuthError: boolean;
+}> {
+  const {
+    apiBase,
+    title,
+    mainCharacter,
+    characterAppearance,
+    artStyle,
+    scenes,
+    targetAspect,
+    concurrency = 2,
+    signal,
+    shouldCancel,
+    onProgress,
+  } = options;
+
+  const nextScenes = [...scenes];
+  const todoIndices = nextScenes
+    .map((sc, idx) => (!sc.imageUrl ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (todoIndices.length === 0) {
+    return { scenes: nextScenes, generatedCount: 0, fallbackCount: 0, fatalAuthError: false };
+  }
+
+  let cursor = 0;
+  let completed = 0;
+  let generatedCount = 0;
+  let fallbackCount = 0;
+  let fatalAuthError = false;
+
+  const runWorker = async () => {
+    while (cursor < todoIndices.length) {
+      if (fatalAuthError || shouldCancel?.() || signal?.aborted) break;
+      const idx = todoIndices[cursor++];
+      const sc = nextScenes[idx];
+      onProgress?.(completed, todoIndices.length, sc.sceneNumber);
+
+      const res = await fetchSceneSvgAsImage(
+        apiBase,
+        {
+          title,
+          mainCharacter,
+          characterAppearance: characterAppearance || mainCharacter,
+          scenePrompt: sc.imagePrompt,
+          narration: sc.narration,
+          role: sc.role,
+          sceneNumber: sc.sceneNumber,
+          totalScenes: nextScenes.length,
+          artStyle,
+          effectType: sc.effectType,
+        },
+        targetAspect,
+        1,
+        signal
+      );
+
+      nextScenes[idx] = {
+        ...sc,
+        imageUrl: res.dataUrl,
+        imageObjectPosition: "50% 45%",
+        imageScale: 1.0,
+      };
+
+      if (res.usedFallback) fallbackCount++;
+      else generatedCount++;
+      if (res.fatalAuthError) fatalAuthError = true;
+
+      completed++;
+      onProgress?.(completed, todoIndices.length, sc.sceneNumber);
+    }
+  };
+
+  const workers = Array.from(
+    { length: Math.min(concurrency, todoIndices.length) },
+    () => runWorker()
+  );
+  await Promise.all(workers);
+
+  return { scenes: nextScenes, generatedCount, fallbackCount, fatalAuthError };
+}
+
 export async function regenerateStorySvgIllustrations(
   apiBase: string,
   story: StoryItem,
   targetAspect: ExportAspect,
   onProgress?: (percent: number, label: string) => void,
-  shouldCancel?: () => boolean
+  shouldCancel?: () => boolean,
+  signal?: AbortSignal
 ): Promise<{
   story: StoryItem;
   generatedCount: number;
   fallbackCount: number;
   fatalAuthError: boolean;
 }> {
-  const nextScenes = [...story.scenes];
-  let generatedCount = 0;
-  let fallbackCount = 0;
-  let fatalAuthError = false;
+  const clearedScenes = story.scenes.map((sc) => ({ ...sc, imageUrl: "" }));
+  const res = await generateScenesSvgParallel({
+    apiBase,
+    title: story.title,
+    mainCharacter: story.mainCharacter,
+    characterAppearance: story.characterAppearance || story.mainCharacter,
+    artStyle: story.artStyle as ArtStyle,
+    scenes: clearedScenes,
+    targetAspect,
+    concurrency: 2,
+    signal,
+    shouldCancel,
+    onProgress: (done, total, scNum) => {
+      const pct = Math.max(5, Math.min(98, Math.round(((done + 0.5) / Math.max(1, total)) * 100)));
+      onProgress?.(pct, `AI menggambar adegan ${scNum}/${story.scenes.length}...`);
+    },
+  });
 
-  for (let i = 0; i < nextScenes.length; i++) {
-    if (shouldCancel?.()) break;
-    const pct = Math.round(((i + 1) / nextScenes.length) * 100);
-    onProgress?.(
-      Math.max(5, Math.min(98, pct)),
-      `Menggambar ilustrasi adegan ${i + 1} dari ${nextScenes.length}...`
-    );
-
-    if (i > 0) {
-      await delay(700);
-    }
-
-    const sc = nextScenes[i];
-    const res = await fetchSceneSvgAsImage(
-      apiBase,
-      {
-        title: story.title,
-        mainCharacter: story.mainCharacter,
-        characterAppearance: story.characterAppearance || story.mainCharacter,
-        scenePrompt: sc.imagePrompt,
-        narration: sc.narration,
-        role: sc.role,
-        sceneNumber: sc.sceneNumber,
-        totalScenes: nextScenes.length,
-        artStyle: story.artStyle as ArtStyle,
-        effectType: sc.effectType,
-      },
-      targetAspect,
-      1
-    );
-
-    nextScenes[i] = {
-      ...sc,
-      imageUrl: res.dataUrl,
-      imageObjectPosition: "50% 45%",
-      imageScale: 1.0,
-    };
-
-    if (res.usedFallback) fallbackCount++;
-    else generatedCount++;
-
-    if (res.fatalAuthError) {
-      fatalAuthError = true;
-      break;
-    }
-  }
-
-  const nextCover = nextScenes[0]?.imageUrl || story.coverUrl;
+  const nextCover = res.scenes[0]?.imageUrl || story.coverUrl;
   return {
     story: {
       ...story,
       coverUrl: nextCover,
       characterSheetUrl: nextCover,
       imageSourceMode: "story_svg",
-      scenes: nextScenes,
+      scenes: res.scenes,
     },
-    generatedCount,
-    fallbackCount,
-    fatalAuthError,
+    generatedCount: res.generatedCount,
+    fallbackCount: res.fallbackCount,
+    fatalAuthError: res.fatalAuthError,
   };
 }

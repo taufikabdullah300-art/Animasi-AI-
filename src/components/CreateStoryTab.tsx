@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   Film,
+  FolderOpen,
   Play,
   RefreshCw,
   RotateCcw,
@@ -31,13 +33,13 @@ import {
   getPlatformPreset,
   getResolutionLabel,
 } from "../lib/constants";
-import { sanitizeFolderName } from "../lib/exporter";
+import { sanitizeFolderName, saveStoryPartsToMasterFolder } from "../lib/exporter";
 import { getCheckpoint, saveCheckpoint, saveStory } from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
 import {
   SERVER_URL_KEY,
-  fetchSceneSvgAsImage,
   fillMissingStoryNarration,
+  generateScenesSvgParallel,
   getStoryApiBase,
 } from "../lib/storyMedia";
 
@@ -99,6 +101,7 @@ interface CreateStoryTabProps {
   folderSettings: FolderSettings;
   onStoryCreated: (story: StoryItem) => void;
   onPlayStory: (story: StoryItem) => void;
+  onSaveStory?: (story: StoryItem) => void;
 }
 
 const AGE_GROUPS: AgeGroup[] = ["3-5 tahun", "6-8 tahun", "9-12 tahun"];
@@ -122,6 +125,7 @@ export function CreateStoryTab({
   folderSettings,
   onStoryCreated,
   onPlayStory,
+  onSaveStory,
 }: CreateStoryTabProps) {
   const [form, setForm] = useState<StoryFormDraft>({
     title: "",
@@ -415,44 +419,27 @@ export function CreateStoryTab({
         updateProgress(3, 30, `Menyiapkan desain visual ${activeForm.mainCharacter} (${activeAspect})...`);
         const apiBase = getApiBase();
         const totalScenes = scenes.length;
-        for (let i = 0; i < totalScenes; i++) {
-          if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
-          if (!scenes[i].imageUrl) {
-            const pct = 32 + Math.round(((i + 1) / Math.max(1, totalScenes)) * 44);
+        const svgBatch = await generateScenesSvgParallel({
+          apiBase,
+          title: activeForm.title,
+          mainCharacter: activeForm.mainCharacter,
+          characterAppearance: currentMeta.characterAppearance,
+          artStyle: activeForm.artStyle,
+          scenes,
+          targetAspect: activeAspect,
+          concurrency: 2,
+          shouldCancel: () => cancelRef.current,
+          onProgress: (done, total, scNum) => {
+            const pct = 32 + Math.round((done / Math.max(1, total)) * 44);
             updateProgress(
               4,
               pct,
-              `AI menggambar adegan ${i + 1} dari ${totalScenes} (${activeAspect})...`
+              `AI menggambar adegan ${scNum}/${totalScenes} (${done}/${total} selesai, lebih cepat)...`
             );
-            if (i > 0) {
-              await new Promise((r) => setTimeout(r, 700));
-            }
-            const svgRes = await fetchSceneSvgAsImage(
-              apiBase,
-              {
-                title: activeForm.title,
-                mainCharacter: activeForm.mainCharacter,
-                characterAppearance: currentMeta.characterAppearance,
-                scenePrompt: scenes[i].imagePrompt,
-                narration: scenes[i].narration,
-                role: scenes[i].role,
-                sceneNumber: scenes[i].sceneNumber,
-                totalScenes,
-                artStyle: activeForm.artStyle,
-                effectType: scenes[i].effectType,
-              },
-              activeAspect,
-              1
-            );
-            if (svgRes.usedFallback) usedSvgFallback = true;
-            scenes[i] = {
-              ...scenes[i],
-              imageUrl: svgRes.dataUrl,
-              imageObjectPosition: "50% 45%",
-              imageScale: 1.0,
-            };
-          }
-        }
+          },
+        });
+        scenes = svgBatch.scenes;
+        if (svgBatch.fallbackCount > 0) usedSvgFallback = true;
         coverUrl = scenes[0]?.imageUrl || coverUrl || APP_ICON_URL;
         characterSheetUrl = coverUrl;
       } else {
@@ -544,9 +531,15 @@ export function CreateStoryTab({
         getApiBase(),
         tempStoryForTts,
         (pct, lbl) => {
-          updateProgress(5, 78 + Math.round((pct / 100) * 18), lbl);
+          updateProgress(5, 78 + Math.round((pct / 100) * 16), lbl);
         },
-        () => cancelRef.current
+        () => cancelRef.current,
+        {
+          timeoutMs: 9500,
+          maxRetry: 1,
+          gapMs: 500,
+          maxConsecutiveFailures: 2,
+        }
       );
       scenes = ttsResult.story.scenes;
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
@@ -581,6 +574,13 @@ export function CreateStoryTab({
       };
 
       await saveStory(newStory);
+      // Automatically write every part (txt, srt, cover, scene jpg, wav) into its own subfolder inside Master Folder
+      try {
+        updateProgress(6, 99, `Menyimpan file per adegan ke folder ${folderName}...`);
+        await saveStoryPartsToMasterFolder(newStory);
+      } catch {
+        // Non-fatal: story is already safely stored inside IndexedDB
+      }
       saveCheckpoint(null);
       setCheckpoint(null);
       setStage(6);
@@ -859,38 +859,52 @@ export function CreateStoryTab({
           <p className="mt-1 text-[14px] text-[#6E5D4E]">
             {finishedStory.scenes.length} adegan · {finishedStory.wordCount} kata · {finishedStory.durationSec} detik · {narratedCount}/{finishedStory.scenes.length} suara narator
           </p>
+          <p className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-[12px] bg-[#FFF8EC] px-3 py-1.5 text-[12px] font-bold text-[#6C4CF1]">
+            <FolderOpen className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              {finishedStory.folderLocation} / {finishedStory.folderName}
+            </span>
+          </p>
         </div>
 
-        <div className="flex flex-col gap-3 sm:flex-row">
+        <div className="grid gap-3 sm:grid-cols-2">
           <button
             type="button"
             onClick={() => onPlayStory(finishedStory)}
-            className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[16px] font-bold text-white hover:bg-[#5436D6]"
+            className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[16px] font-bold text-white hover:bg-[#5436D6]"
           >
             <Play className="h-5 w-5 fill-current" />
-            <span>Putar Animasi</span>
+            <span>Preview</span>
           </button>
           <button
             type="button"
-            onClick={() => {
-              setFinishedStory(null);
-              setForm({
-                title: "",
-                mainCharacter: "",
-                ageGroup: "6-8 tahun",
-                durationSec: 30,
-                artStyle: "Kartun 2D",
-                moralMessage: "",
-                targetPlatform: "wa_status",
-                targetAspect: "9:16",
-              });
-            }}
-            className="flex min-h-[56px] flex-1 items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
+            onClick={() => onSaveStory?.(finishedStory)}
+            className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
           >
-            <Sparkles className="h-5 w-5" />
-            <span>Buat Cerita Baru</span>
+            <Download className="h-5 w-5" />
+            <span>Simpan Video MP4</span>
           </button>
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setFinishedStory(null);
+            setForm({
+              title: "",
+              mainCharacter: "",
+              ageGroup: "6-8 tahun",
+              durationSec: 30,
+              artStyle: "Kartun 2D",
+              moralMessage: "",
+              targetPlatform: "wa_status",
+              targetAspect: "9:16",
+            });
+          }}
+          className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] border border-[#33261A]/15 bg-[#FFF8EC] px-5 text-[14px] font-bold text-[#33261A]"
+        >
+          <Sparkles className="h-4 w-4 text-[#6C4CF1]" />
+          <span>Buat Cerita Baru</span>
+        </button>
       </div>
     );
   }
