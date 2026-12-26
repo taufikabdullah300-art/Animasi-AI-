@@ -604,7 +604,7 @@ function renderStoryFrame(options: {
   });
 }
 
-async function decodeSceneAudioBuffers(
+export async function decodeSceneAudioBuffers(
   story: StoryItem
 ): Promise<Array<AudioBuffer | null>> {
   const results: Array<AudioBuffer | null> = story.scenes.map(() => null);
@@ -1229,6 +1229,592 @@ export async function renderStoryVideoBlob(options: {
   }
 }
 
+/**
+ * Merge all scene narrator AudioBuffers into a single 16-bit PCM mono WAV aligned
+ * precisely to `sceneDurs` so `audio-narator.wav` stays 100% synced with `subtitle.srt`.
+ */
+export function mergeSceneAudioToWavBlob(
+  decodedScenes: Array<AudioBuffer | null>,
+  sceneDurs: number[],
+  sampleRate = 24000
+): Blob | null {
+  const hasAny = decodedScenes.some((b) => Boolean(b));
+  if (!hasAny) return null;
+
+  const totalSec = Math.max(
+    1,
+    sceneDurs.reduce((a, b) => a + Math.max(0.5, b || 0), 0)
+  );
+  const totalSamples = Math.max(sampleRate, Math.ceil(totalSec * sampleRate));
+  const mixed = new Float32Array(totalSamples);
+
+  let cursorSec = 0;
+  for (let i = 0; i < decodedScenes.length; i++) {
+    const buf = decodedScenes[i];
+    const slotDur = Math.max(0.5, sceneDurs[i] || 5);
+    if (buf && buf.length > 0) {
+      const chCount = Math.max(1, buf.numberOfChannels);
+      const srcRate = buf.sampleRate;
+      const startSample = Math.min(totalSamples, Math.round(cursorSec * sampleRate));
+      const maxSlotSamples = Math.max(1, Math.round(slotDur * sampleRate));
+      const outLen = Math.min(
+        totalSamples - startSample,
+        Math.round((buf.length / srcRate) * sampleRate),
+        maxSlotSamples
+      );
+      const ratio = buf.length / Math.max(1, Math.round((buf.length / srcRate) * sampleRate));
+
+      const channels: Float32Array[] = [];
+      for (let c = 0; c < chCount; c++) {
+        channels.push(buf.getChannelData(c));
+      }
+
+      for (let n = 0; n < outLen; n++) {
+        const srcPos = n * ratio;
+        const idx0 = Math.floor(srcPos);
+        const idx1 = Math.min(buf.length - 1, idx0 + 1);
+        const frac = srcPos - idx0;
+        let sample = 0;
+        for (let c = 0; c < chCount; c++) {
+          const s0 = channels[c][idx0] ?? 0;
+          const s1 = channels[c][idx1] ?? s0;
+          sample += s0 + (s1 - s0) * frac;
+        }
+        mixed[startSample + n] = sample / chCount;
+      }
+    }
+    cursorSec += slotDur;
+  }
+
+  // Encode 16-bit PCM RIFF WAV
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = totalSamples * blockAlign;
+  const wavBuf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(wavBuf);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataSize, true);
+
+  let outOffset = 44;
+  for (let i = 0; i < totalSamples; i++) {
+    const s = Math.max(-1, Math.min(1, mixed[i]));
+    view.setInt16(outOffset, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
+    outOffset += 2;
+  }
+
+  return new Blob([wavBuf], { type: "audio/wav" });
+}
+
+function renderPlainNarratorFrame(params: {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  sc: SceneItem;
+  words: string[];
+  t: number;
+  aspect: ExportAspect;
+  watermark?: WatermarkSettings | null;
+}): void {
+  const { ctx, width, height, sc, words, t, aspect, watermark } = params;
+  const isVertical = aspect === "9:16";
+  const sidePad = Math.round(width * (isVertical ? 0.08 : 0.07));
+
+  // Pure clean solid black background (zero images, ideal for standalone audio+subtitle or overlay)
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, width, height);
+
+  const text = (sc.narration || "").trim();
+  if (text) {
+    const maxW = Math.max(120, width - sidePad * 2);
+    const maxLines = isVertical ? 8 : 5;
+    let fontSize = Math.max(24, Math.round(Math.min(width, height) * (isVertical ? 0.058 : 0.06)));
+    let lines: string[] = [];
+    for (let attempt = 0; attempt < 5; attempt++) {
+      ctx.font = `800 ${fontSize}px Nunito, sans-serif`;
+      lines = wrapCanvasText(ctx, text, maxW);
+      if (lines.length <= maxLines || fontSize <= 20) break;
+      fontSize = Math.max(20, Math.round(fontSize * 0.86));
+    }
+
+    const lineH = Math.round(fontSize * 1.38);
+    const blockH = lines.length * lineH;
+    const startY = Math.round((height - blockH) / 2);
+
+    const speechProgress = Math.min(1, t / 0.92);
+    const activeWordIdx = Math.min(
+      Math.max(0, words.length - 1),
+      Math.floor(speechProgress * words.length)
+    );
+    let wordCursor = 0;
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    lines.forEach((line, lIdx) => {
+      const lWords = line.split(/\s+/).filter(Boolean);
+      const fullW = ctx.measureText(line).width;
+      let drawX = (width - fullW) / 2;
+      const drawY = startY + (lIdx + 0.5) * lineH;
+      lWords.forEach((wd) => {
+        ctx.fillStyle = wordCursor === activeWordIdx ? "#FFC93D" : "#FFFFFF";
+        ctx.fillText(wd, drawX, drawY);
+        drawX += ctx.measureText(`${wd} `).width;
+        wordCursor++;
+      });
+    });
+  }
+
+  // Optional permanent watermark kept cleanly near edge
+  drawWatermarkOnCanvas(ctx, width, height, watermark, {
+    sidePadPx: sidePad,
+    topPadPx: Math.round(height * (isVertical ? 0.06 : 0.04)),
+  });
+}
+
+async function renderNarratorOnlyAudioBuffer(
+  decodedScenes: Array<AudioBuffer | null>,
+  sceneDurs: number[],
+  sampleRate = 48000,
+  numChannels = 1
+): Promise<AudioBuffer | null> {
+  try {
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+        .webkitOfflineAudioContext;
+    if (!OfflineCtx) return null;
+    const totalSec = Math.max(1, sceneDurs.reduce((a, b) => a + b, 0));
+    const offline = new OfflineCtx(numChannels, Math.ceil(totalSec * sampleRate), sampleRate);
+
+    let cursor = 0;
+    for (let i = 0; i < decodedScenes.length; i++) {
+      const decoded = decodedScenes[i];
+      const slotDur = sceneDurs[i] || 5;
+      if (decoded) {
+        try {
+          const src = offline.createBufferSource();
+          src.buffer = decoded;
+          if (decoded.duration > slotDur - 0.1) {
+            const neededRate = decoded.duration / Math.max(0.5, slotDur - 0.1);
+            src.playbackRate.value = Math.min(1.28, neededRate);
+          }
+          const ng = offline.createGain();
+          ng.gain.value = 1.05;
+          src.connect(ng);
+          ng.connect(offline.destination);
+          src.start(cursor);
+        } catch {
+          // ignore broken chunk
+        }
+      }
+      cursor += slotDur;
+    }
+
+    return await offline.startRendering();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Render a clean, lightweight video with NO background image (solid black canvas),
+ * containing ONLY synchronized narrator audio + crisp subtitle text (+ optional watermark).
+ */
+export async function renderPlainNarratorVideoBlob(options: {
+  story: StoryItem;
+  aspect: ExportAspect;
+  decodedScenes?: Array<AudioBuffer | null>;
+  sceneDurs?: number[];
+  watermark?: WatermarkSettings | null;
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
+}): Promise<{
+  blob: Blob;
+  ext: "mp4" | "webm";
+  mimeType: string;
+  durationSec: number;
+  sceneDurs: number[];
+  narratedCount: number;
+}> {
+  const { story, aspect, watermark, signal, onProgress } = options;
+  const { width, height } = getVideoDimensions("720p", aspect);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas video tidak tersedia di peramban ini.");
+
+  const fps = 12;
+  const bitrate = 1_200_000;
+
+  onProgress?.(5, "Menyelaraskan suara narator & subtitle...");
+  const decodedScenes = options.decodedScenes ?? (await decodeSceneAudioBuffers(story));
+  const narratedCount = decodedScenes.filter((b) => Boolean(b)).length;
+  const sceneDurs =
+    options.sceneDurs && options.sceneDurs.length === story.scenes.length
+      ? options.sceneDurs
+      : computeSynchronizedSceneDurations(
+          story,
+          decodedScenes.map((b) => (b ? b.duration : null))
+        );
+  const totalDurationSec = Number(sceneDurs.reduce((a, b) => a + b, 0).toFixed(1));
+
+  // 1. Prefer WebCodecs H.264 + AAC MP4 (fast, clean, universally playable)
+  if (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") {
+    let supportedVideoConfig: VideoEncoderConfig | null = null;
+    for (const codec of ["avc1.42001f", "avc1.42E01F", "avc1.4d001f", "avc1.64001f"]) {
+      try {
+        const cfg: VideoEncoderConfig = { codec, width, height, bitrate, framerate: fps };
+        const sup = await VideoEncoder.isConfigSupported(cfg);
+        if (sup.supported) {
+          supportedVideoConfig = sup.config || cfg;
+          break;
+        }
+      } catch {
+        // try next
+      }
+    }
+
+    if (supportedVideoConfig) {
+      let chosenAudioCfg: { sampleRate: number; numberOfChannels: number; bitrate: number } | null =
+        null;
+      let audioBuffer: AudioBuffer | null = null;
+      if (
+        narratedCount > 0 &&
+        typeof AudioEncoder !== "undefined" &&
+        typeof AudioData !== "undefined"
+      ) {
+        for (const cand of [
+          { sampleRate: 48000, numberOfChannels: 1, bitrate: 96_000 },
+          { sampleRate: 44100, numberOfChannels: 1, bitrate: 96_000 },
+          { sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 },
+        ]) {
+          try {
+            const aSup = await AudioEncoder.isConfigSupported({
+              codec: "mp4a.40.2",
+              numberOfChannels: cand.numberOfChannels,
+              sampleRate: cand.sampleRate,
+              bitrate: cand.bitrate,
+            });
+            if (aSup.supported) {
+              chosenAudioCfg = cand;
+              break;
+            }
+          } catch {
+            // try next
+          }
+        }
+        if (chosenAudioCfg) {
+          audioBuffer = await renderNarratorOnlyAudioBuffer(
+            decodedScenes,
+            sceneDurs,
+            chosenAudioCfg.sampleRate,
+            chosenAudioCfg.numberOfChannels
+          );
+        }
+      }
+
+      const useAudio = Boolean(chosenAudioCfg && audioBuffer);
+      const target = new ArrayBufferTarget();
+      const muxer = new Muxer({
+        target,
+        video: { codec: "avc", width, height },
+        ...(useAudio && chosenAudioCfg
+          ? {
+              audio: {
+                codec: "aac",
+                numberOfChannels: chosenAudioCfg.numberOfChannels,
+                sampleRate: chosenAudioCfg.sampleRate,
+              },
+            }
+          : {}),
+        fastStart: "in-memory",
+      });
+
+      let videoErr: Error | null = null;
+      const videoEncoder = new VideoEncoder({
+        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+        error: (e) => {
+          videoErr = e instanceof Error ? e : new Error(String(e));
+        },
+      });
+
+      let audioErr: Error | null = null;
+      let audioEncoder: AudioEncoder | null = null;
+      if (useAudio && chosenAudioCfg) {
+        audioEncoder = new AudioEncoder({
+          output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+          error: (e) => {
+            audioErr = e instanceof Error ? e : new Error(String(e));
+          },
+        });
+      }
+
+      try {
+        videoEncoder.configure(supportedVideoConfig);
+        if (audioEncoder && chosenAudioCfg) {
+          audioEncoder.configure({
+            codec: "mp4a.40.2",
+            sampleRate: chosenAudioCfg.sampleRate,
+            numberOfChannels: chosenAudioCfg.numberOfChannels,
+            bitrate: chosenAudioCfg.bitrate,
+          });
+        }
+
+        const totalFrames = Math.max(
+          1,
+          sceneDurs.reduce((acc, d) => acc + Math.max(1, Math.round(d * fps)), 0)
+        );
+        let frameIndex = 0;
+
+        for (let sIdx = 0; sIdx < story.scenes.length; sIdx++) {
+          if (signal?.aborted) throw new Error("Proses dibatalkan.");
+          const sc = story.scenes[sIdx];
+          const frames = Math.max(1, Math.round(sceneDurs[sIdx] * fps));
+          const words = (sc.narration || "").split(/\s+/).filter(Boolean);
+
+          for (let f = 0; f < frames; f++) {
+            if (signal?.aborted) throw new Error("Proses dibatalkan.");
+            if (videoErr) throw videoErr;
+
+            renderPlainNarratorFrame({
+              ctx,
+              width,
+              height,
+              sc,
+              words,
+              t: f / Math.max(1, frames),
+              aspect,
+              watermark,
+            });
+
+            const vf = new VideoFrame(canvas, {
+              timestamp: Math.round((frameIndex * 1_000_000) / fps),
+              duration: Math.round(1_000_000 / fps),
+            });
+            videoEncoder.encode(vf, { keyFrame: frameIndex % (fps * 2) === 0 });
+            vf.close();
+
+            frameIndex++;
+            if (frameIndex % 8 === 0 || frameIndex === totalFrames) {
+              const pct = Math.min(82, 10 + Math.round((frameIndex / totalFrames) * 72));
+              onProgress?.(pct, `Membuat video polos adegan ${sIdx + 1}/${story.scenes.length}...`);
+              while (videoEncoder.encodeQueueSize > 8) {
+                await new Promise((r) => setTimeout(r, 2));
+              }
+            }
+          }
+        }
+
+        await videoEncoder.flush();
+
+        if (audioEncoder && audioBuffer && chosenAudioCfg) {
+          onProgress?.(88, "Memasukkan suara narator ke video...");
+          const chCount = chosenAudioCfg.numberOfChannels;
+          const sr = chosenAudioCfg.sampleRate;
+          const totalSamples = audioBuffer.length;
+          const chunkFrames = 1024;
+          for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
+            if (signal?.aborted) throw new Error("Proses dibatalkan.");
+            if (audioErr) throw audioErr;
+            const len = Math.min(chunkFrames, totalSamples - offset);
+            const planar = new Float32Array(len * chCount);
+            for (let c = 0; c < chCount; c++) {
+              const chData = audioBuffer.getChannelData(
+                Math.min(c, audioBuffer.numberOfChannels - 1)
+              );
+              planar.set(chData.subarray(offset, offset + len), c * len);
+            }
+            const ad = new AudioData({
+              format: "f32-planar",
+              sampleRate: sr,
+              numberOfFrames: len,
+              numberOfChannels: chCount,
+              timestamp: Math.round((offset * 1_000_000) / sr),
+              data: planar,
+            });
+            audioEncoder.encode(ad);
+            ad.close();
+            while (audioEncoder.encodeQueueSize > 16) {
+              await new Promise((r) => setTimeout(r, 2));
+            }
+          }
+          await audioEncoder.flush();
+        }
+
+        muxer.finalize();
+        const mp4Blob = new Blob([target.buffer], { type: "video/mp4" });
+        if (mp4Blob.size > 1024) {
+          onProgress?.(100, "Video narator polos MP4 siap!");
+          return {
+            blob: mp4Blob,
+            ext: "mp4",
+            mimeType: "video/mp4",
+            durationSec: totalDurationSec,
+            sceneDurs,
+            narratedCount,
+          };
+        }
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        console.warn("WebCodecs plain video gagal, beralih ke MediaRecorder:", err);
+      } finally {
+        try {
+          if (videoEncoder.state !== "closed") videoEncoder.close();
+        } catch {
+          // ignore
+        }
+        try {
+          if (audioEncoder && audioEncoder.state !== "closed") audioEncoder.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: MediaRecorder (real-time lightweight plain background)
+  const stream = canvas.captureStream(fps);
+  let audioCtx: AudioContext | null = null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx && narratedCount > 0) {
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => undefined);
+      }
+      const dest = audioCtx.createMediaStreamDestination();
+      const startAt = audioCtx.currentTime + 0.05;
+      let cursor = startAt;
+      for (let i = 0; i < decodedScenes.length; i++) {
+        const decoded = decodedScenes[i];
+        const slotDur = sceneDurs[i] || 5;
+        if (decoded) {
+          try {
+            const src = audioCtx.createBufferSource();
+            src.buffer = decoded;
+            if (decoded.duration > slotDur - 0.1) {
+              src.playbackRate.value = Math.min(
+                1.28,
+                decoded.duration / Math.max(0.5, slotDur - 0.1)
+              );
+            }
+            const ng = audioCtx.createGain();
+            ng.gain.value = 1.0;
+            src.connect(ng);
+            ng.connect(dest);
+            src.start(cursor);
+          } catch {
+            // ignore
+          }
+        }
+        cursor += slotDur;
+      }
+      dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+    }
+  } catch {
+    // proceed video-only if audio capture restricted
+  }
+
+  const chosen = [
+    { mime: "video/mp4;codecs=avc1.42E01E,mp4a.40.2", ext: "mp4" as const },
+    { mime: "video/mp4", ext: "mp4" as const },
+    { mime: "video/webm;codecs=vp9,opus", ext: "webm" as const },
+    { mime: "video/webm", ext: "webm" as const },
+  ].find((c) => {
+    try {
+      return typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(c.mime);
+    } catch {
+      return false;
+    }
+  }) || { mime: "video/webm", ext: "webm" as const };
+
+  const recorder = new MediaRecorder(stream, {
+    mimeType: chosen.mime,
+    videoBitsPerSecond: bitrate,
+  });
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data.size > 0) chunks.push(ev.data);
+  };
+  recorder.start(250);
+
+  const totalFrames = Math.max(
+    1,
+    sceneDurs.reduce((acc, d) => acc + Math.max(1, Math.round(d * fps)), 0)
+  );
+  let rendered = 0;
+
+  try {
+    for (let sIdx = 0; sIdx < story.scenes.length; sIdx++) {
+      if (signal?.aborted) throw new Error("Proses dibatalkan.");
+      const sc = story.scenes[sIdx];
+      const frames = Math.max(1, Math.round(sceneDurs[sIdx] * fps));
+      const words = (sc.narration || "").split(/\s+/).filter(Boolean);
+      for (let f = 0; f < frames; f++) {
+        if (signal?.aborted) throw new Error("Proses dibatalkan.");
+        renderPlainNarratorFrame({
+          ctx,
+          width,
+          height,
+          sc,
+          words,
+          t: f / Math.max(1, frames),
+          aspect,
+          watermark,
+        });
+        rendered++;
+        if (f % 4 === 0) {
+          onProgress?.(
+            Math.min(96, 10 + Math.round((rendered / totalFrames) * 86)),
+            `Membuat video polos adegan ${sIdx + 1}/${story.scenes.length}...`
+          );
+        }
+        await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
+      }
+    }
+    const done = new Promise<Blob>((resolve) => {
+      recorder.onstop = () => resolve(new Blob(chunks, { type: chosen.mime }));
+    });
+    recorder.stop();
+    const finalBlob = await done;
+    audioCtx?.close().catch(() => undefined);
+    onProgress?.(100, "Video narator polos siap!");
+    return {
+      blob: finalBlob,
+      ext: chosen.ext,
+      mimeType: chosen.mime,
+      durationSec: totalDurationSec,
+      sceneDurs,
+      narratedCount,
+    };
+  } catch (err) {
+    if (recorder.state !== "inactive") recorder.stop();
+    audioCtx?.close().catch(() => undefined);
+    throw err;
+  }
+}
+
 export function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -1283,9 +1869,23 @@ export async function exportStoryFolderZip(options: {
   }
 
   const sceneBlobs: Array<{ num: number; jpg?: Blob; wav?: Blob }> = [];
+  const decodedForMerge = await decodeSceneAudioBuffers(story);
+  const resolvedDurs =
+    sceneDurs && sceneDurs.length === story.scenes.length
+      ? sceneDurs
+      : computeSynchronizedSceneDurations(
+          story,
+          decodedForMerge.map((b) => (b ? b.duration : null))
+        );
+  const fullNarratorWav = mergeSceneAudioToWavBlob(decodedForMerge, resolvedDurs);
+  if (fullNarratorWav) {
+    root.file("audio-narator.wav", fullNarratorWav);
+  }
+
   for (const sc of story.scenes) {
+    const imgData =
+      story.imageSourceMode === "narator_only" ? null : await fetchImageAsDataUrl(sc.imageUrl);
     let jpg: Blob | undefined;
-    const imgData = await fetchImageAsDataUrl(sc.imageUrl);
     if (imgData) {
       jpg = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
         dataUrlToJpegBlob(imgData)
@@ -1298,9 +1898,6 @@ export async function exportStoryFolderZip(options: {
       if (b64) {
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         wav = new Blob([bytes], { type: "audio/wav" });
-        if (sc.sceneNumber === 1) {
-          root.file("audio-narator.wav", wav);
-        }
         sceneImgFolder.file(`audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`, wav);
       }
     }
@@ -1334,6 +1931,10 @@ export async function exportStoryFolderZip(options: {
       if (await nativeSaveFile(folder, "karakter-acuan.jpg", charRefBlob, "image/jpeg")) savedCount++;
     }
 
+    if (fullNarratorWav) {
+      if (await nativeSaveFile(folder, "audio-narator.wav", fullNarratorWav, "audio/wav")) savedCount++;
+    }
+
     for (const item of sceneBlobs) {
       if (item.jpg) {
         const ok = await nativeSaveFile(
@@ -1345,10 +1946,6 @@ export async function exportStoryFolderZip(options: {
         if (ok) savedCount++;
       }
       if (item.wav) {
-        if (item.num === 1) {
-          const okMain = await nativeSaveFile(folder, "audio-narator.wav", item.wav, "audio/wav");
-          if (okMain) savedCount++;
-        }
         const ok = await nativeSaveFile(
           `${folder}/gambar-adegan`,
           `audio-adegan-${String(item.num).padStart(2, "0")}.wav`,
@@ -1413,60 +2010,98 @@ export async function exportStoryFolderZip(options: {
 export async function saveStoryPartsToMasterFolder(
   story: StoryItem,
   onProgress?: (label: string) => void,
-  watermark?: WatermarkSettings | null
+  watermark?: WatermarkSettings | null,
+  options?: {
+    videoBlob?: Blob;
+    videoExt?: "mp4" | "webm";
+    sceneDurs?: number[];
+    decodedScenes?: Array<AudioBuffer | null>;
+    fullNarratorWav?: Blob | null;
+  }
 ): Promise<number> {
   const folder = story.folderName || sanitizeFolderName(story.title, story.createdAt, story.durationSec);
+  const skipImages = story.imageSourceMode === "narator_only";
+  const decoded = options?.decodedScenes ?? (await decodeSceneAudioBuffers(story));
+  const sceneDurs =
+    options?.sceneDurs && options.sceneDurs.length === story.scenes.length
+      ? options.sceneDurs
+      : computeSynchronizedSceneDurations(
+          story,
+          decoded.map((b) => (b ? b.duration : null))
+        );
+  const fullNarratorWav =
+    options?.fullNarratorWav !== undefined
+      ? options.fullNarratorWav
+      : mergeSceneAudioToWavBlob(decoded, sceneDurs);
+  const srtBlob = new Blob([generateSrtContent(story, sceneDurs)], {
+    type: "application/x-subrip",
+  });
+  const txtBlob = new Blob([generateTxtContent(story)], { type: "text/plain" });
+  const videoName = options?.videoBlob
+    ? getStoryMp4FileName(story.title, options.videoExt || "mp4")
+    : "";
   let savedCount = 0;
 
   // Fast write of every story part into MasterFolder/<folder>/ on Android APK
   if (isNativeAndroid()) {
-    onProgress?.(`Menyimpan file cerita ke folder ${folder}...`);
-    const txtBlob = new Blob([generateTxtContent(story)], { type: "text/plain" });
-    const srtBlob = new Blob([generateSrtContent(story)], { type: "application/x-subrip" });
+    onProgress?.(`Menyimpan narator & subtitle ke folder ${folder}...`);
     if (await nativeSaveFile(folder, "cerita.txt", txtBlob, "text/plain")) savedCount++;
     if (await nativeSaveFile(folder, "subtitle.srt", srtBlob, "application/x-subrip")) savedCount++;
-
-    const coverData = await fetchImageAsDataUrl(story.coverUrl);
-    if (coverData) {
-      const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
-        dataUrlToJpegBlob(coverData)
-      );
-      if (await nativeSaveFile(folder, "sampul.jpg", coverBlob, "image/jpeg")) {
+    if (fullNarratorWav) {
+      if (await nativeSaveFile(folder, "audio-narator.wav", fullNarratorWav, "audio/wav")) {
+        savedCount++;
+      }
+    }
+    if (options?.videoBlob && videoName) {
+      const vMime = options.videoExt === "webm" ? "video/webm" : "video/mp4";
+      if (await nativeSaveFile(folder, videoName, options.videoBlob, vMime)) {
         savedCount++;
       }
     }
 
-    const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
-    if (charRefData) {
-      const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
-      if (charBlob && (await nativeSaveFile(folder, "karakter-acuan.jpg", charBlob, "image/jpeg"))) {
-        savedCount++;
+    if (!skipImages) {
+      const coverData = await fetchImageAsDataUrl(story.coverUrl);
+      if (coverData) {
+        const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
+          dataUrlToJpegBlob(coverData)
+        );
+        if (await nativeSaveFile(folder, "sampul.jpg", coverBlob, "image/jpeg")) {
+          savedCount++;
+        }
+      }
+
+      const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
+      if (charRefData) {
+        const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
+        if (charBlob && (await nativeSaveFile(folder, "karakter-acuan.jpg", charBlob, "image/jpeg"))) {
+          savedCount++;
+        }
       }
     }
 
+    const audioSubDir = skipImages ? "audio-adegan" : "gambar-adegan";
     for (const sc of story.scenes) {
-      const imgData = await fetchImageAsDataUrl(sc.imageUrl);
-      if (imgData) {
-        const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
-          dataUrlToJpegBlob(imgData)
-        );
-        const ok = await nativeSaveFile(
-          `${folder}/gambar-adegan`,
-          `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
-          sceneBlob,
-          "image/jpeg"
-        );
-        if (ok) savedCount++;
+      if (!skipImages) {
+        const imgData = await fetchImageAsDataUrl(sc.imageUrl);
+        if (imgData) {
+          const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
+            dataUrlToJpegBlob(imgData)
+          );
+          const ok = await nativeSaveFile(
+            `${folder}/gambar-adegan`,
+            `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`,
+            sceneBlob,
+            "image/jpeg"
+          );
+          if (ok) savedCount++;
+        }
       }
       if (sc.audioUrl?.startsWith("data:audio/")) {
         const buf = dataUrlToArrayBuffer(sc.audioUrl);
         if (buf && buf.byteLength > 0) {
           const wavBlob = new Blob([buf], { type: "audio/wav" });
-          if (sc.sceneNumber === 1) {
-            if (await nativeSaveFile(folder, "audio-narator.wav", wavBlob, "audio/wav")) savedCount++;
-          }
           const ok = await nativeSaveFile(
-            `${folder}/gambar-adegan`,
+            `${folder}/${audioSubDir}`,
             `audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`,
             wavBlob,
             "audio/wav"
@@ -1487,7 +2122,10 @@ export async function saveStoryPartsToMasterFolder(
       ).queryPermission?.({ mode: "readwrite" });
       if (perm === "granted") {
         const subDir = await handle.getDirectoryHandle(folder, { create: true });
-        const imgDir = await subDir.getDirectoryHandle("gambar-adegan", { create: true });
+        const partDir = await subDir.getDirectoryHandle(
+          skipImages ? "audio-adegan" : "gambar-adegan",
+          { create: true }
+        );
         const writePart = async (dir: FileSystemDirectoryHandle, name: string, blob: Blob) => {
           const fh = await dir.getFileHandle(name, { create: true });
           const w = await fh.createWritable();
@@ -1495,34 +2133,43 @@ export async function saveStoryPartsToMasterFolder(
           await w.close();
           savedCount++;
         };
-        await writePart(subDir, "cerita.txt", new Blob([generateTxtContent(story)], { type: "text/plain" }));
-        await writePart(subDir, "subtitle.srt", new Blob([generateSrtContent(story)], { type: "application/x-subrip" }));
-        const coverData = await fetchImageAsDataUrl(story.coverUrl);
-        if (coverData) {
-          const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
-            dataUrlToJpegBlob(coverData)
-          );
-          await writePart(subDir, "sampul.jpg", coverBlob);
+        await writePart(subDir, "cerita.txt", txtBlob);
+        await writePart(subDir, "subtitle.srt", srtBlob);
+        if (fullNarratorWav) {
+          await writePart(subDir, "audio-narator.wav", fullNarratorWav);
         }
-        const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
-        if (charRefData) {
-          const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
-          if (charBlob) await writePart(subDir, "karakter-acuan.jpg", charBlob);
+        if (options?.videoBlob && videoName) {
+          await writePart(subDir, videoName, options.videoBlob);
+        }
+        if (!skipImages) {
+          const coverData = await fetchImageAsDataUrl(story.coverUrl);
+          if (coverData) {
+            const coverBlob = await renderWatermarkedJpegBlob(coverData, watermark).catch(() =>
+              dataUrlToJpegBlob(coverData)
+            );
+            await writePart(subDir, "sampul.jpg", coverBlob);
+          }
+          const charRefData = await fetchImageAsDataUrl(story.characterSheetUrl);
+          if (charRefData) {
+            const charBlob = await dataUrlToJpegBlob(charRefData).catch(() => null);
+            if (charBlob) await writePart(subDir, "karakter-acuan.jpg", charBlob);
+          }
         }
         for (const sc of story.scenes) {
-          const imgData = await fetchImageAsDataUrl(sc.imageUrl);
-          if (imgData) {
-            const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
-              dataUrlToJpegBlob(imgData)
-            );
-            await writePart(imgDir, `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`, sceneBlob);
+          if (!skipImages) {
+            const imgData = await fetchImageAsDataUrl(sc.imageUrl);
+            if (imgData) {
+              const sceneBlob = await renderWatermarkedJpegBlob(imgData, watermark).catch(() =>
+                dataUrlToJpegBlob(imgData)
+              );
+              await writePart(partDir, `adegan-${String(sc.sceneNumber).padStart(2, "0")}.jpg`, sceneBlob);
+            }
           }
           if (sc.audioUrl?.startsWith("data:audio/")) {
             const buf = dataUrlToArrayBuffer(sc.audioUrl);
             if (buf && buf.byteLength > 0) {
               const wavBlob = new Blob([buf], { type: "audio/wav" });
-              if (sc.sceneNumber === 1) await writePart(subDir, "audio-narator.wav", wavBlob);
-              await writePart(imgDir, `audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`, wavBlob);
+              await writePart(partDir, `audio-adegan-${String(sc.sceneNumber).padStart(2, "0")}.wav`, wavBlob);
             }
           }
         }

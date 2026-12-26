@@ -401,10 +401,10 @@ export async function fillMissingStoryNarration(
   }
 
   const signal = options?.signal;
-  const timeoutMs = options?.timeoutMs ?? 10000;
-  const maxRetry = options?.maxRetry ?? 1;
-  const gapMs = options?.gapMs ?? 550;
-  const maxConsecutiveFailures = options?.maxConsecutiveFailures ?? 2;
+  const timeoutMs = options?.timeoutMs ?? 22000;
+  const maxRetry = options?.maxRetry ?? 2;
+  const gapMs = options?.gapMs ?? 650;
+  const maxConsecutiveFailures = options?.maxConsecutiveFailures ?? 4;
 
   const nextScenes = [...story.scenes];
   let filledCount = 0;

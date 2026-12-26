@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  FileText,
   Film,
   Folder,
   FolderOpen,
   ImagePlus,
   MessageCircle,
+  Mic,
   Play,
   RefreshCw,
   RotateCcw,
@@ -40,7 +42,17 @@ import {
   getPlatformPreset,
   getResolutionLabel,
 } from "../lib/constants";
-import { buildUniqueStoryFolderName, saveStoryPartsToMasterFolder } from "../lib/exporter";
+import {
+  buildUniqueStoryFolderName,
+  computeSynchronizedSceneDurations,
+  decodeSceneAudioBuffers,
+  generateSrtContent,
+  getStoryMp4FileName,
+  mergeSceneAudioToWavBlob,
+  renderPlainNarratorVideoBlob,
+  saveStoryPartsToMasterFolder,
+  triggerDownload,
+} from "../lib/exporter";
 import {
   clearUploadedCharacterPhoto,
   getCheckpoint,
@@ -96,6 +108,7 @@ function getSavedImageSource(): ImageSource {
   try {
     const saved = localStorage.getItem(IMAGE_SOURCE_KEY);
     if (
+      saved === "narator_only" ||
       saved === "story_svg" ||
       saved === "ai" ||
       saved === "builtin" ||
@@ -106,7 +119,7 @@ function getSavedImageSource(): ImageSource {
   } catch {
     // ignore
   }
-  return "story_svg";
+  return "narator_only";
 }
 
 function isBillingOrQuotaError(message: string): boolean {
@@ -181,6 +194,14 @@ export function CreateStoryTab({
   const [statusMessage, setStatusMessage] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
   const [finishedStory, setFinishedStory] = useState<StoryItem | null>(null);
+  const [narratorArtifacts, setNarratorArtifacts] = useState<{
+    wavBlob: Blob | null;
+    srtBlob: Blob;
+    videoBlob: Blob | null;
+    videoExt: "mp4" | "webm";
+    savedFilesCount: number;
+  } | null>(null);
+  const [saveNotice, setSaveNotice] = useState("");
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
   const [serverStatusMsg, setServerStatusMsg] = useState("");
   const [checkingServer, setCheckingServer] = useState(false);
@@ -412,10 +433,10 @@ export function CreateStoryTab({
         durationSec: matchedOpt.durationSec,
         artStyle: effectiveStyle,
       }));
-      handleSelectImageSource("upload");
+      handleSelectImageSource("narator_only");
       setFormError("");
       setAiIdeaMsg(
-        `Ide seru gaya ${effectiveStyle} siap (${aiPromptScenes} adegan)! Tekan "Buat Prompt WA (${aiPromptScenes} Adegan)" atau "BUAT ANIMASI".`
+        `Ide seru gaya ${effectiveStyle} siap (${aiPromptScenes} adegan)! Tekan "Buat Narator & Subtitle (${aiPromptScenes} Adegan)".`
       );
     } catch (err) {
       setAiIdeaMsg(err instanceof Error ? err.message : "Gagal membuat ide cerita AI.");
@@ -424,7 +445,7 @@ export function CreateStoryTab({
     }
   };
 
-  const handleStartPromptWaStory = (sourceOverride: ImageSource = "upload") => {
+  const handleStartPromptWaStory = (sourceOverride: ImageSource = "narator_only") => {
     const matchedOpt =
       SCENE_COUNT_OPTIONS.find((o) => o.count === aiPromptScenes) || SCENE_COUNT_OPTIONS[0];
     const resolvedTitle =
@@ -549,6 +570,8 @@ export function CreateStoryTab({
     setFormError("");
     setErrorBanner("");
     setFinishedStory(null);
+    setNarratorArtifacts(null);
+    setSaveNotice("");
     setIsGenerating(true);
     cancelRef.current = false;
 
@@ -650,8 +673,12 @@ export function CreateStoryTab({
         activeForm.targetAspect || getPlatformPreset(activeForm.targetPlatform).aspect;
       let usedSvgFallback = false;
 
-      // STAGE 3 & 4: Story-matched free AI SVG illustrations, paid AI raster images, or Miko sample
-      if (activeImageSource === "builtin") {
+      // STAGE 3 & 4: Skip image/cartoon animation for narator_only mode
+      if (activeImageSource === "narator_only") {
+        // Fast path: jump straight to Stage 3 narrator audio generation
+        characterSheetUrl = uploadedPhoto?.dataUrl || "";
+        coverUrl = uploadedPhoto?.dataUrl || "";
+      } else if (activeImageSource === "builtin") {
         updateProgress(3, 42, "Menyiapkan ilustrasi contoh Miko...");
         characterSheetUrl = characterSheetUrl || APP_ICON_URL;
         await new Promise((r) => setTimeout(r, 200));
@@ -768,8 +795,15 @@ export function CreateStoryTab({
 
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
-      // STAGE 5: Indonesian voice narrator for ALL scenes (paced with retry backoff so slide 2+ never drops!)
-      updateProgress(5, 78, "Membuat suara narator Bahasa Indonesia untuk semua adegan...");
+      // STAGE 5 (or STAGE 3 in narator_only): Indonesian voice narrator for ALL scenes
+      const ttsStageNum = activeImageSource === "narator_only" ? 3 : 5;
+      const ttsStartPct = activeImageSource === "narator_only" ? 28 : 78;
+      const ttsSpanPct = activeImageSource === "narator_only" ? 38 : 16;
+      updateProgress(
+        ttsStageNum,
+        ttsStartPct,
+        `Membuat suara narator Bahasa Indonesia untuk ${scenes.length} adegan...`
+      );
       const tempStoryForTts: StoryItem = {
         id: jobId,
         title: activeForm.title.trim(),
@@ -782,7 +816,7 @@ export function CreateStoryTab({
         moralMessage: currentMeta.moralMessage,
         youtubeDescription: currentMeta.youtubeDescription,
         wordCount: currentMeta.wordCount,
-        coverUrl: coverUrl || scenes[0]?.imageUrl || APP_ICON_URL,
+        coverUrl: coverUrl || scenes[0]?.imageUrl || (activeImageSource === "narator_only" ? "" : APP_ICON_URL),
         characterSheetUrl: characterSheetUrl || undefined,
         scenes,
         createdAt: new Date().toISOString(),
@@ -798,21 +832,20 @@ export function CreateStoryTab({
         getApiBase(),
         tempStoryForTts,
         (pct, lbl) => {
-          updateProgress(5, 78 + Math.round((pct / 100) * 16), lbl);
+          updateProgress(ttsStageNum, ttsStartPct + Math.round((pct / 100) * ttsSpanPct), lbl);
         },
         () => cancelRef.current,
         {
-          timeoutMs: 12000,
-          maxRetry: 1,
+          timeoutMs: 22000,
+          maxRetry: 2,
           gapMs: 650,
-          maxConsecutiveFailures: 2,
+          maxConsecutiveFailures: 4,
         }
       );
       scenes = ttsResult.story.scenes;
       if (cancelRef.current) throw new Error("Pembuatan cerita dijeda.");
 
-      // STAGE 6: Finalize and save locally to IndexedDB
-      updateProgress(6, 98, "Menyimpan cerita, adegan, gambar, dan subtitle ke perangkat...");
+      // Finalize story metadata
       const createdAt = new Date().toISOString();
       const folderName = buildUniqueStoryFolderName(
         activeForm.title,
@@ -832,7 +865,10 @@ export function CreateStoryTab({
         moralMessage: currentMeta.moralMessage,
         youtubeDescription: currentMeta.youtubeDescription,
         wordCount: currentMeta.wordCount,
-        coverUrl: coverUrl || scenes[0]?.imageUrl || APP_ICON_URL,
+        coverUrl:
+          coverUrl ||
+          scenes[0]?.imageUrl ||
+          (activeImageSource === "narator_only" ? "" : APP_ICON_URL),
         characterSheetUrl: characterSheetUrl || uploadedPhoto?.dataUrl || undefined,
         scenes,
         createdAt,
@@ -845,20 +881,84 @@ export function CreateStoryTab({
         targetAspect: activeAspect,
       };
 
-      await saveStory(newStory);
-      // Automatically write every part (txt, srt, cover, scene jpg, wav) into its own subfolder inside Master Folder
-      try {
-        updateProgress(6, 99, `Menyimpan file per adegan ke folder ${folderName}...`);
-        await saveStoryPartsToMasterFolder(newStory, undefined, watermarkSettings);
-      } catch {
-        // Non-fatal: story is already safely stored inside IndexedDB
+      // Build full merged narrator WAV + synchronized SRT (+ clean plain video without background image)
+      const decodedScenes = await decodeSceneAudioBuffers(newStory);
+      const syncSceneDurs = computeSynchronizedSceneDurations(
+        newStory,
+        decodedScenes.map((b) => (b ? b.duration : null))
+      );
+      const totalSyncDur = Number(syncSceneDurs.reduce((a, b) => a + b, 0).toFixed(1));
+      const fullNarratorWav = mergeSceneAudioToWavBlob(decodedScenes, syncSceneDurs);
+      const srtBlob = new Blob([generateSrtContent(newStory, syncSceneDurs)], {
+        type: "application/x-subrip",
+      });
+
+      let plainVideoBlob: Blob | null = null;
+      let plainVideoExt: "mp4" | "webm" = "mp4";
+      if (activeImageSource === "narator_only") {
+        updateProgress(4, 70, "Membuat video polos (tanpa latar) berisi narator & subtitle...");
+        try {
+          const videoRes = await renderPlainNarratorVideoBlob({
+            story: { ...newStory, durationSec: totalSyncDur },
+            aspect: activeAspect,
+            decodedScenes,
+            sceneDurs: syncSceneDurs,
+            watermark: watermarkSettings,
+            onProgress: (pct, lbl) => {
+              updateProgress(4, 70 + Math.round((pct / 100) * 20), lbl);
+            },
+          });
+          plainVideoBlob = videoRes.blob;
+          plainVideoExt = videoRes.ext;
+        } catch (vidErr) {
+          console.warn("Video polos dilewati (audio & subtitle tetap disimpan):", vidErr);
+        }
       }
+
+      const finalStageNum = activeImageSource === "narator_only" ? 5 : 6;
+      updateProgress(finalStageNum, 94, `Menyimpan narator & subtitle ke folder ${folderName}...`);
+      const storyToSave: StoryItem = {
+        ...newStory,
+        durationSec: totalSyncDur || newStory.durationSec,
+      };
+      await saveStory(storyToSave);
+
+      let savedFilesCount = 0;
+      try {
+        savedFilesCount = await saveStoryPartsToMasterFolder(
+          storyToSave,
+          undefined,
+          watermarkSettings,
+          {
+            videoBlob: plainVideoBlob || undefined,
+            videoExt: plainVideoExt,
+            sceneDurs: syncSceneDurs,
+            decodedScenes,
+            fullNarratorWav,
+          }
+        );
+      } catch {
+        // Non-fatal: story & downloadable artifacts remain available on screen
+      }
+
+      if (activeImageSource === "narator_only") {
+        setNarratorArtifacts({
+          wavBlob: fullNarratorWav,
+          srtBlob,
+          videoBlob: plainVideoBlob,
+          videoExt: plainVideoExt,
+          savedFilesCount,
+        });
+      }
+
       await saveCheckpointFull(null);
       setCheckpoint(null);
-      setStage(6);
+      setStage(finalStageNum);
       setPercent(100);
       setStatusMessage(
-        activeImageSource === "upload"
+        activeImageSource === "narator_only"
+          ? `Selesai! ${ttsResult.filledCount + (scenes.length - ttsResult.filledCount - ttsResult.missingCount)}/${scenes.length} suara narator, subtitle.srt${plainVideoBlob ? `, dan video polos .${plainVideoExt}` : ""} siap disimpan.`
+          : activeImageSource === "upload"
           ? "Naskah, suara narator & prompt siap! Tekan tombol Upload Gambar per Adegan untuk mengisi gambar realistis."
           : activeImageSource === "story_svg"
           ? usedSvgFallback
@@ -868,8 +968,8 @@ export function CreateStoryTab({
           ? "Cerita selesai disimpan dengan ilustrasi contoh Miko!"
           : "Dongeng animasi siap diputar dan disimpan sebagai video MP4!"
       );
-      setFinishedStory(newStory);
-      onStoryCreated(newStory);
+      setFinishedStory(storyToSave);
+      onStoryCreated(storyToSave);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Terjadi kesalahan saat membuat cerita.";
       setErrorBanner(msg);
@@ -891,7 +991,15 @@ export function CreateStoryTab({
     const shouldShowServerForm =
       !getApiBase() || isConnectionError(errorBanner) || showServerConfig;
     const stageList =
-      imageSource === "builtin"
+      imageSource === "narator_only"
+        ? [
+            { num: 1, title: "AI menulis cerita sesuai prompt" },
+            { num: 2, title: "Memecah cerita menjadi adegan" },
+            { num: 3, title: "Membuat suara narator semua adegan" },
+            { num: 4, title: "Membuat video polos (tanpa latar) + subtitle" },
+            { num: 5, title: "Menyimpan narator, subtitle & video ke folder" },
+          ]
+        : imageSource === "builtin"
         ? [
             { num: 1, title: "AI menulis cerita anak" },
             { num: 2, title: "Memecah cerita menjadi adegan" },
@@ -924,17 +1032,25 @@ export function CreateStoryTab({
       <div className="mx-auto max-w-2xl space-y-5">
         <div className="rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10">
           <div className="flex items-center gap-3.5">
-            <div className="h-14 w-14 overflow-hidden rounded-[16px] bg-[#6C4CF1]/10 shrink-0">
-              <img
-                src={checkpoint?.characterSheetUrl || APP_ICON_URL}
-                alt="Proses AI"
-                className="h-full w-full object-cover"
-                referrerPolicy="no-referrer"
-              />
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[16px] bg-[#6C4CF1]/10">
+              {imageSource === "narator_only" ? (
+                <Mic className="h-7 w-7 text-[#6C4CF1]" />
+              ) : (
+                <img
+                  src={checkpoint?.characterSheetUrl || APP_ICON_URL}
+                  alt="Proses AI"
+                  className="h-full w-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              )}
             </div>
             <div className="min-w-0 flex-1">
               <h2 className="font-display text-[22px] font-bold text-[#33261A]">
-                {errorBanner ? "Proses Dijeda" : "Membuat Dongeng Animasi"}
+                {errorBanner
+                  ? "Proses Dijeda"
+                  : imageSource === "narator_only"
+                  ? "Membuat Narator & Subtitle"
+                  : "Membuat Dongeng Animasi"}
               </h2>
               <p className="truncate text-[14px] text-[#6E5D4E]">{form.title || checkpoint?.form.title}</p>
             </div>
@@ -979,34 +1095,24 @@ export function CreateStoryTab({
                   <button
                     type="button"
                     onClick={() => {
-                      handleSelectImageSource("upload");
-                      void runPipeline(checkpoint, "upload");
+                      handleSelectImageSource("narator_only");
+                      void runPipeline(checkpoint, "narator_only");
                     }}
                     className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#FF8A3D] px-4 text-[15px] font-bold text-white shadow-sm hover:bg-[#EA7121]"
                   >
-                    <ImagePlus className="h-5 w-5" />
-                    <span>Isi Gambar Sendiri per Adegan (Gratis)</span>
+                    <Mic className="h-5 w-5" />
+                    <span>Lanjutkan Narator + Subtitle + Video Polos</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      handleSelectImageSource("story_svg");
-                      void runPipeline(checkpoint, "story_svg");
+                      handleSelectImageSource("upload");
+                      void runPipeline(checkpoint, "upload");
                     }}
-                    className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white shadow-sm hover:bg-[#5436D6]"
+                    className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white shadow-sm hover:bg-[#5436D6]"
                   >
-                    <Sparkles className="h-4 w-4" />
-                    <span>Selesaikan dengan Ilustrasi AI (Gratis)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleSelectImageSource("builtin");
-                      void handleFinishWithBuiltInArt(checkpoint);
-                    }}
-                    className="w-full py-1 text-center text-[13px] font-bold text-amber-900/80 underline underline-offset-2"
-                  >
-                    Atau pakai gambar contoh Miko saja
+                    <ImagePlus className="h-4 w-4" />
+                    <span>Mode Upload Gambar &amp; Prompt WA</span>
                   </button>
                 </div>
               )}
@@ -1129,8 +1235,10 @@ export function CreateStoryTab({
   }
 
   if (finishedStory) {
+    const isNarratorOnly = finishedStory.imageSourceMode === "narator_only";
     const usedUploadMode = finishedStory.imageSourceMode === "upload";
     const usedBuiltInArt =
+      !isNarratorOnly &&
       !usedUploadMode &&
       (finishedStory.imageSourceMode === "builtin" ||
         finishedStory.characterSheetUrl === APP_ICON_URL);
@@ -1138,9 +1246,85 @@ export function CreateStoryTab({
     const narratedCount = finishedStory.scenes.filter((sc) => Boolean(sc.audioUrl)).length;
     const filledImgCount = finishedStory.scenes.filter((sc) => Boolean(sc.imageUrl)).length;
     const missingUploadCount = finishedStory.scenes.length - filledImgCount;
-    const missingArtCount = usedUploadMode
+    const missingArtCount = isNarratorOnly || usedUploadMode
       ? 0
       : finishedStory.scenes.filter((sc) => Boolean(sc.usedFallback)).length;
+
+    const handleDownloadNarratorFiles = async (which: "all" | "wav" | "srt" | "video") => {
+      try {
+        const videoFileName = getStoryMp4FileName(
+          finishedStory.title,
+          narratorArtifacts?.videoExt || "mp4"
+        );
+        if (which === "wav") {
+          if (narratorArtifacts?.wavBlob) {
+            triggerDownload(narratorArtifacts.wavBlob, "audio-narator.wav");
+            setSaveNotice("File audio-narator.wav berhasil diunduh.");
+          } else {
+            const dec = await decodeSceneAudioBuffers(finishedStory);
+            const durs = computeSynchronizedSceneDurations(
+              finishedStory,
+              dec.map((b) => (b ? b.duration : null))
+            );
+            const merged = mergeSceneAudioToWavBlob(dec, durs);
+            if (merged) {
+              triggerDownload(merged, "audio-narator.wav");
+              setSaveNotice("File audio-narator.wav berhasil diunduh.");
+            } else {
+              setSaveNotice("Belum ada file audio narator yang berhasil direkam.");
+            }
+          }
+          return;
+        }
+        if (which === "srt") {
+          const blob =
+            narratorArtifacts?.srtBlob ||
+            new Blob([generateSrtContent(finishedStory)], { type: "application/x-subrip" });
+          triggerDownload(blob, "subtitle.srt");
+          setSaveNotice("File subtitle.srt berhasil diunduh.");
+          return;
+        }
+        if (which === "video") {
+          if (narratorArtifacts?.videoBlob) {
+            triggerDownload(narratorArtifacts.videoBlob, videoFileName);
+            setSaveNotice(`Video polos ${videoFileName} berhasil diunduh.`);
+          } else {
+            setSaveNotice("Video polos belum tersedia di sesi ini. Tekan Simpan ke Folder / Unduh.");
+          }
+          return;
+        }
+        const saved = await saveStoryPartsToMasterFolder(
+          finishedStory,
+          undefined,
+          watermarkSettings,
+          narratorArtifacts
+            ? {
+                videoBlob: narratorArtifacts.videoBlob || undefined,
+                videoExt: narratorArtifacts.videoExt,
+                fullNarratorWav: narratorArtifacts.wavBlob,
+              }
+            : undefined
+        );
+        if (saved > 0) {
+          setSaveNotice(
+            `${saved} file (audio narator, subtitle.srt${narratorArtifacts?.videoBlob ? `, video polos` : ""}) tersimpan di folder ${finishedStory.folderName}.`
+          );
+        } else {
+          if (narratorArtifacts?.wavBlob) {
+            triggerDownload(narratorArtifacts.wavBlob, "audio-narator.wav");
+          }
+          if (narratorArtifacts?.srtBlob) {
+            triggerDownload(narratorArtifacts.srtBlob, "subtitle.srt");
+          }
+          if (narratorArtifacts?.videoBlob) {
+            triggerDownload(narratorArtifacts.videoBlob, videoFileName);
+          }
+          setSaveNotice("File audio narator, subtitle.srt, dan video polos diunduh ke perangkat.");
+        }
+      } catch {
+        setSaveNotice("Gagal menyimpan file. Coba unduh satu per satu di bawah.");
+      }
+    };
 
     const handleRetryMissingScenes = async () => {
       if (!navigator.onLine) {
@@ -1182,17 +1366,34 @@ export function CreateStoryTab({
 
     return (
       <div className="mx-auto max-w-2xl rounded-[20px] bg-white p-6 shadow-sm border border-[#33261A]/10 text-center space-y-5">
-        <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
-          <img
-            src={finishedStory.coverUrl}
-            alt={finishedStory.title}
-            className="aspect-video w-full object-cover"
-            referrerPolicy="no-referrer"
-          />
-        </div>
+        {isNarratorOnly ? (
+          <div className="mx-auto flex max-w-md flex-col items-center justify-center rounded-[16px] bg-black px-5 py-8 text-white shadow-md">
+            <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[#6C4CF1]">
+              <Mic className="h-7 w-7 text-white" />
+            </div>
+            <p className="text-[12px] font-bold uppercase tracking-wide text-[#FFC93D]">
+              Video Polos · Tanpa Latar Belakang
+            </p>
+            <p className="mt-2 line-clamp-2 text-[15px] font-bold leading-snug text-white">
+              {finishedStory.scenes[0]?.narration || finishedStory.title}
+            </p>
+          </div>
+        ) : (
+          <div className="mx-auto max-w-md overflow-hidden rounded-[16px] shadow-md">
+            <img
+              src={finishedStory.coverUrl || APP_ICON_URL}
+              alt={finishedStory.title}
+              className="aspect-video w-full object-cover"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+        )}
+
         <div>
           <p className="text-[13px] font-bold text-[#6C4CF1]">
-            {usedUploadMode
+            {isNarratorOnly
+              ? `Narator & Subtitle Siap (${narratedCount}/${finishedStory.scenes.length} Audio)`
+              : usedUploadMode
               ? missingUploadCount > 0
                 ? `Naskah & Prompt Siap · ${filledImgCount}/${finishedStory.scenes.length} Gambar Terisi`
                 : `Gambar Upload Sendiri Lengkap (${filledImgCount}/${finishedStory.scenes.length})`
@@ -1205,7 +1406,7 @@ export function CreateStoryTab({
           <h2 className="mt-1 font-display text-[26px] font-bold text-[#33261A]">
             {finishedStory.title}
           </h2>
-          <p className="mt-1 text-[14px] text-[#6E5D4E]">
+          <p className="mt-1 text-[14px] text-[#6E5D4E] tabular-nums">
             {finishedStory.scenes.length} adegan · {finishedStory.wordCount} kata · {finishedStory.durationSec} detik · {narratedCount}/{finishedStory.scenes.length} suara narator
           </p>
           <p className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-[12px] bg-[#FFF8EC] px-3 py-1.5 text-[12px] font-bold text-[#6C4CF1]">
@@ -1214,85 +1415,165 @@ export function CreateStoryTab({
               {finishedStory.folderLocation} / {finishedStory.folderName}
             </span>
           </p>
+          {isNarratorOnly && narratorArtifacts && narratorArtifacts.savedFilesCount > 0 && (
+            <p className="mt-1.5 text-[12.5px] font-semibold text-emerald-700">
+              {narratorArtifacts.savedFilesCount} file otomatis disimpan ke folder di atas (audio-narator.wav, subtitle.srt, cerita.txt{narratorArtifacts.videoBlob ? `, video polos .${narratorArtifacts.videoExt}` : ""}).
+            </p>
+          )}
         </div>
 
-        {(usedUploadMode || missingUploadCount > 0) && onEditScenes && (
-          <div className="rounded-[14px] border border-[#6C4CF1]/25 bg-[#6C4CF1]/8 p-3.5 text-center space-y-2.5">
-            <p className="text-[13px] font-semibold text-[#33261A]">
-              {missingUploadCount > 0
-                ? `Salin prompt siap pakai untuk tiap adegan (Realistis / 3D / Buku Cerita), buat gambar di AI gratis pilihanmu, lalu upload di sini.`
-                : `Semua gambar adegan sudah terisi. Kamu masih bisa mengganti gambar atau memilih sampul kapan saja.`}
-            </p>
-            <button
-              type="button"
-              onClick={() => onEditScenes(finishedStory)}
-              className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-emerald-600 px-4 text-[15px] font-bold text-white shadow-sm hover:bg-emerald-700"
-            >
-              <MessageCircle className="h-5 w-5 shrink-0" />
-              <span>
-                Salin ke WA AI &amp; Upload ({filledImgCount}/{finishedStory.scenes.length})
-              </span>
-            </button>
+        {saveNotice && (
+          <div className="rounded-[12px] border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-[13px] font-semibold text-emerald-900">
+            {saveNotice}
           </div>
         )}
 
-        {missingArtCount > 0 && (
-          <div className="rounded-[14px] border border-amber-200 bg-amber-50 p-3.5 text-center space-y-2.5">
-            <p className="text-[13px] font-semibold text-amber-900">
-              {missingArtCount} adegan masih memakai latar sementara karena koneksi/kuota AI sempat sibuk.
-            </p>
+        {isNarratorOnly ? (
+          <div className="space-y-2.5">
             <button
               type="button"
-              onClick={() => void handleRetryMissingScenes()}
-              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
+              onClick={() => void handleDownloadNarratorFiles("all")}
+              className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[15px] font-bold text-white shadow-sm hover:bg-[#EA7121]"
             >
-              <RefreshCw className="h-4 w-4" />
-              <span>Lengkapi {missingArtCount} Adegan yang Kosong</span>
+              <FolderOpen className="h-5 w-5 shrink-0" />
+              <span>Simpan Audio + Subtitle + Video Polos</span>
             </button>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handleDownloadNarratorFiles("wav")}
+                className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#6C4CF1] px-3 text-[13px] font-bold text-white hover:bg-[#5436D6]"
+              >
+                <Mic className="h-4 w-4 shrink-0" />
+                <span>Unduh Audio (.wav)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDownloadNarratorFiles("srt")}
+                className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-[14px] bg-[#2FA8FF] px-3 text-[13px] font-bold text-white hover:bg-[#1E91E6]"
+              >
+                <FileText className="h-4 w-4 shrink-0" />
+                <span>Unduh Subtitle (.srt)</span>
+              </button>
+            </div>
+            {narratorArtifacts?.videoBlob && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadNarratorFiles("video")}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] border border-[#33261A]/20 bg-[#1B1433] px-4 text-[14px] font-bold text-white"
+              >
+                <Download className="h-4 w-4 shrink-0" />
+                <span>Unduh Video Polos (.{narratorArtifacts.videoExt})</span>
+              </button>
+            )}
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => onPlayStory(finishedStory)}
+                className="flex min-h-[48px] items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-white px-4 text-[14px] font-bold text-[#6C4CF1]"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                <span>Preview Cerita</span>
+              </button>
+              {onEditScenes && (
+                <button
+                  type="button"
+                  onClick={() => onEditScenes(finishedStory)}
+                  className="flex min-h-[48px] items-center justify-center gap-2 rounded-[14px] bg-emerald-600 px-4 text-[14px] font-bold text-white hover:bg-emerald-700"
+                >
+                  <MessageCircle className="h-4 w-4 shrink-0" />
+                  <span>Prompt WA AI (Opsional)</span>
+                </button>
+              )}
+            </div>
           </div>
+        ) : (
+          <>
+            {(usedUploadMode || missingUploadCount > 0) && onEditScenes && (
+              <div className="rounded-[14px] border border-[#6C4CF1]/25 bg-[#6C4CF1]/8 p-3.5 text-center space-y-2.5">
+                <p className="text-[13px] font-semibold text-[#33261A]">
+                  {missingUploadCount > 0
+                    ? `Salin prompt siap pakai untuk tiap adegan (Realistis / 3D / Buku Cerita), buat gambar di AI gratis pilihanmu, lalu upload di sini.`
+                    : `Semua gambar adegan sudah terisi. Kamu masih bisa mengganti gambar atau memilih sampul kapan saja.`}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onEditScenes(finishedStory)}
+                  className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-[14px] bg-emerald-600 px-4 text-[15px] font-bold text-white shadow-sm hover:bg-emerald-700"
+                >
+                  <MessageCircle className="h-5 w-5 shrink-0" />
+                  <span>
+                    Salin ke WA AI &amp; Upload ({filledImgCount}/{finishedStory.scenes.length})
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {missingArtCount > 0 && (
+              <div className="rounded-[14px] border border-amber-200 bg-amber-50 p-3.5 text-center space-y-2.5">
+                <p className="text-[13px] font-semibold text-amber-900">
+                  {missingArtCount} adegan masih memakai latar sementara karena koneksi/kuota AI sempat sibuk.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRetryMissingScenes()}
+                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white hover:bg-[#5436D6]"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  <span>Lengkapi {missingArtCount} Adegan yang Kosong</span>
+                </button>
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => onPlayStory(finishedStory)}
+                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[16px] font-bold text-white hover:bg-[#5436D6]"
+              >
+                <Play className="h-5 w-5 fill-current" />
+                <span>Preview</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSaveStory?.(finishedStory)}
+                className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
+              >
+                <Download className="h-5 w-5" />
+                <span>Simpan Video MP4</span>
+              </button>
+            </div>
+            {!usedUploadMode && missingUploadCount === 0 && onEditScenes && (
+              <button
+                type="button"
+                onClick={() => onEditScenes(finishedStory)}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-white px-5 text-[14px] font-bold text-[#6C4CF1]"
+              >
+                <ImagePlus className="h-4 w-4 shrink-0" />
+                <span>Atur / Ganti Gambar Adegan</span>
+              </button>
+            )}
+          </>
         )}
 
-        <div className="grid gap-3 sm:grid-cols-2">
-          <button
-            type="button"
-            onClick={() => onPlayStory(finishedStory)}
-            className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#6C4CF1] px-5 text-[16px] font-bold text-white hover:bg-[#5436D6]"
-          >
-            <Play className="h-5 w-5 fill-current" />
-            <span>Preview</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onSaveStory?.(finishedStory)}
-            className="flex min-h-[56px] items-center justify-center gap-2 rounded-[16px] bg-[#FF8A3D] px-5 text-[16px] font-bold text-white hover:bg-[#EA7121]"
-          >
-            <Download className="h-5 w-5" />
-            <span>Simpan Video MP4</span>
-          </button>
-        </div>
-        {!usedUploadMode && missingUploadCount === 0 && onEditScenes && (
-          <button
-            type="button"
-            onClick={() => onEditScenes(finishedStory)}
-            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-white px-5 text-[14px] font-bold text-[#6C4CF1]"
-          >
-            <ImagePlus className="h-4 w-4 shrink-0" />
-            <span>Atur / Ganti Gambar Adegan</span>
-          </button>
-        )}
         <button
           type="button"
           onClick={() => {
             setFinishedStory(null);
+            setNarratorArtifacts(null);
+            setSaveNotice("");
+            setAiPromptInput("");
+            setAiIdeaResult(null);
+            setAiIdeaMsg("");
             setForm({
               title: "",
               mainCharacter: "",
               ageGroup: "6-8 tahun",
               durationSec: 30,
-              artStyle: "Kartun 2D",
+              artStyle: aiPromptStyle,
               moralMessage: "",
-              targetPlatform: "wa_status",
-              targetAspect: "9:16",
+              targetPlatform: form.targetPlatform || "wa_status",
+              targetAspect: form.targetAspect || "9:16",
             });
           }}
           className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[14px] border border-[#33261A]/15 bg-[#FFF8EC] px-5 text-[14px] font-bold text-[#33261A]"
@@ -1668,11 +1949,11 @@ export function CreateStoryTab({
             </button>
             <button
               type="button"
-              onClick={() => handleStartPromptWaStory("upload")}
+              onClick={() => handleStartPromptWaStory("narator_only")}
               className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-[14px] bg-emerald-600 px-4 text-[14px] font-bold text-white shadow-xs hover:bg-emerald-700"
             >
-              <MessageCircle className="h-4 w-4 shrink-0" />
-              <span>Buat Prompt WA ({aiPromptScenes} Adegan)</span>
+              <Mic className="h-4 w-4 shrink-0" />
+              <span>Buat Narator &amp; Subtitle ({aiPromptScenes} Adegan)</span>
             </button>
           </div>
         </section>
@@ -1723,15 +2004,15 @@ export function CreateStoryTab({
         </div>
       </div>
 
-      {/* Big sticky orange BUAT ANIMASI button right above the 6-tab bottom bar */}
+      {/* Big sticky orange button right above the 6-tab bottom bar */}
       <div className="sticky bottom-[76px] z-20 mt-4">
         <button
           type="button"
-          onClick={() => handleStartPromptWaStory(imageSource)}
-          className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[17px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
+          onClick={() => handleStartPromptWaStory("narator_only")}
+          className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[16px] sm:text-[17px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
         >
           <Film className="h-6 w-6 shrink-0" />
-          <span className="whitespace-nowrap">BUAT ANIMASI</span>
+          <span className="whitespace-nowrap">BUAT NARATOR &amp; SUBTITLE</span>
         </button>
       </div>
     </div>

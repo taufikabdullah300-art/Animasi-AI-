@@ -343,8 +343,8 @@ app.post("/api/ai/story", async (req, res) => {
       targetPlatform,
       targetAspect,
     } = req.body ?? {};
-    const cleanTitle = String(title ?? "").trim().slice(0, 160);
-    const cleanChar = String(mainCharacter ?? "").trim().slice(0, 140);
+    const cleanTitle = String(title ?? "").trim().slice(0, 400);
+    const cleanChar = String(mainCharacter ?? "").trim().slice(0, 140) || "tokoh utama sesuai cerita";
     const cleanAge = String(ageGroup ?? "6-8 tahun").trim();
     const cleanStyle = String(artStyle ?? "Kartun 2D").trim();
     const cleanMoral = String(moralMessage ?? "").trim().slice(0, 200);
@@ -359,8 +359,8 @@ app.post("/api/ai/story", async (req, res) => {
       targetAspect ?? (isVerticalPlatform ? "9:16" : cleanPlatform === "feed_square" ? "1:1" : "16:9")
     ).trim();
 
-    if (!cleanTitle || !cleanChar) {
-      res.status(400).json({ message: "Judul cerita dan karakter utama wajib diisi." });
+    if (!cleanTitle) {
+      res.status(400).json({ message: "Judul atau prompt cerita wajib diisi." });
       return;
     }
 
@@ -902,7 +902,7 @@ app.post("/api/ai/tts", async (req, res) => {
 
     let interaction;
     let lastTtsErr: unknown = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         interaction = await audioAi.interactions.create({
           model: "gemini-3.8-flash-lite-tts",
@@ -939,8 +939,8 @@ app.post("/api/ai/tts", async (req, res) => {
           raw.includes("resource_exhausted") ||
           raw.includes("503") ||
           raw.includes("500");
-        if (attempt === 0 && transient) {
-          await new Promise((r) => setTimeout(r, 900));
+        if (attempt < 2 && transient) {
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
           continue;
         }
         throw err;

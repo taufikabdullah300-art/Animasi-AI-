@@ -20,7 +20,7 @@ export type TargetPlatform =
   | "fb_video"
   | "feed_square";
 
-export type ImageSourceMode = "story_svg" | "ai" | "builtin" | "upload";
+export type ImageSourceMode = "narator_only" | "story_svg" | "ai" | "builtin" | "upload";
 
 export type SceneRole = "Pembuka" | "Masalah" | "Usaha" | "Penyelesaian" | "Pesan Moral";
 

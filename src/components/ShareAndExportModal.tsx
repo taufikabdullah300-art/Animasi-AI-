@@ -18,6 +18,7 @@ import {
   exportStoryFolderZip,
   generatePdfBlob,
   getStoryMp4FileName,
+  renderPlainNarratorVideoBlob,
   renderStoryVideoBlob,
   sanitizeFolderName,
   triggerDownload,
@@ -104,6 +105,7 @@ export function ShareAndExportModal({
 
   const needsStoryArtUpgrade =
     !activeStory.isSample &&
+    activeStory.imageSourceMode !== "narator_only" &&
     activeStory.imageSourceMode !== "story_svg" &&
     activeStory.imageSourceMode !== "ai" &&
     activeStory.imageSourceMode !== "upload" &&
@@ -181,18 +183,30 @@ export function ShareAndExportModal({
     if (videoCacheRef.current?.key === cacheKey) {
       return videoCacheRef.current.result;
     }
-    const video = await renderStoryVideoBlob({
-      story: workingStory,
-      quality,
-      aspect,
-      watermark: watermarkSettings,
-      maxTotalDurationSec: maxDur,
-      signal,
-      onProgress: (pct, lbl) => {
-        setRenderPercent(pct);
-        setRenderLabel(lbl);
-      },
-    });
+    const video =
+      workingStory.imageSourceMode === "narator_only"
+        ? await renderPlainNarratorVideoBlob({
+            story: workingStory,
+            aspect,
+            watermark: watermarkSettings,
+            signal,
+            onProgress: (pct, lbl) => {
+              setRenderPercent(pct);
+              setRenderLabel(lbl);
+            },
+          })
+        : await renderStoryVideoBlob({
+            story: workingStory,
+            quality,
+            aspect,
+            watermark: watermarkSettings,
+            maxTotalDurationSec: maxDur,
+            signal,
+            onProgress: (pct, lbl) => {
+              setRenderPercent(pct);
+              setRenderLabel(lbl);
+            },
+          });
     videoCacheRef.current = { key: cacheKey, result: video };
     return video;
   };
@@ -662,12 +676,18 @@ export function ShareAndExportModal({
             <div className="rounded-[16px] bg-[#FFF8EC] p-4 space-y-2.5 border border-[#33261A]/10">
               <p className="text-[14px] font-bold text-[#33261A]">Siap Upload ke YouTube</p>
               <div className="flex gap-3">
-                <img
-                  src={activeStory.coverUrl}
-                  alt="Thumbnail YouTube"
-                  className="h-20 w-32 shrink-0 rounded-[10px] object-cover"
-                  referrerPolicy="no-referrer"
-                />
+                {activeStory.coverUrl ? (
+                  <img
+                    src={activeStory.coverUrl}
+                    alt="Thumbnail YouTube"
+                    className="h-20 w-32 shrink-0 rounded-[10px] object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="flex h-20 w-32 shrink-0 items-center justify-center rounded-[10px] bg-black text-[11px] font-bold text-[#FFC93D]">
+                    Video Polos
+                  </div>
+                )}
                 <div className="min-w-0 flex-1 space-y-2">
                   <input
                     type="text"

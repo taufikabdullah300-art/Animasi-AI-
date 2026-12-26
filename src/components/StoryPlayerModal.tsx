@@ -283,6 +283,9 @@ export function StoryPlayerModal({
               const targetAsp = story.targetAspect || getPlatformPreset(story.targetPlatform).aspect;
               const isWideOrSquareStory = targetAsp === "16:9" || targetAsp === "1:1";
               const srcUrl = currentScene.imageUrl || story.coverUrl;
+              if (!srcUrl) {
+                return <div className="h-full w-full bg-black" />;
+              }
               if (isWideOrSquareStory) {
                 return (
                   <div className="relative flex h-full w-full items-center justify-center bg-[#1B1433]">

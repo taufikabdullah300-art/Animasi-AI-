@@ -7,6 +7,7 @@ import {
   Heart,
   History,
   ImagePlus,
+  Mic,
   Play,
   Search,
   Share2,
@@ -389,13 +390,22 @@ export function LibraryTab({
                     >
                       <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
                         {/* Thumbnail */}
-                        <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[14px] bg-[#1E1638] sm:w-44">
-                          <img
-                            src={story.coverUrl}
-                            alt={story.title}
-                            className="h-full w-full object-cover"
-                            referrerPolicy="no-referrer"
-                          />
+                        <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[14px] bg-[#0B0B10] sm:w-44">
+                          {story.imageSourceMode === "narator_only" && !story.coverUrl ? (
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-black text-white">
+                              <Mic className="h-7 w-7 text-[#FFC93D]" />
+                              <span className="text-[11px] font-bold tracking-wide text-white/90">
+                                Narator + Subtitle
+                              </span>
+                            </div>
+                          ) : (
+                            <img
+                              src={story.coverUrl || APP_ICON_URL}
+                              alt={story.title}
+                              className="h-full w-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          )}
                           <button
                             type="button"
                             onClick={() => onToggleFavorite(story)}
