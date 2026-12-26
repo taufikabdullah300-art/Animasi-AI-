@@ -18,7 +18,6 @@ import {
   WifiOff,
 } from "lucide-react";
 import {
-  AgeGroup,
   ArtStyle,
   FolderSettings,
   GenerationCheckpoint,
@@ -31,12 +30,12 @@ import {
 } from "../types";
 import {
   APP_ICON_URL,
-  DURATION_OPTIONS,
   MIKO_IMAGES,
   PLATFORM_PRESETS,
   RANDOM_STORY_IDEAS,
   SCENE_COUNT_OPTIONS,
   calculateStoryPlan,
+  detectArtStyleFromPrompt,
   formatIndonesianNumber,
   getPlatformPreset,
   getResolutionLabel,
@@ -134,12 +133,11 @@ interface CreateStoryTabProps {
   onEditScenes?: (story: StoryItem) => void;
 }
 
-const AGE_GROUPS: AgeGroup[] = ["3-5 tahun", "6-8 tahun", "9-12 tahun"];
-const ART_STYLES: Array<{ id: ArtStyle; desc: string }> = [
-  { id: "Realistis", desc: "Tampilan foto alami seperti asli (terbaik untuk prompt Meta AI WA)." },
-  { id: "Kartun 2D", desc: "Garis tebal, warna cerah, mudah dilihat anak." },
-  { id: "Buku Cerita", desc: "Ilustrasi cat air hangat seperti dongeng klasik." },
-  { id: "3D Lucu", desc: "Tampilan lembut seperti film animasi modern." },
+const PROMPT_ART_STYLES: Array<{ id: ArtStyle; label: string }> = [
+  { id: "Realistis", label: "Realistis (Foto)" },
+  { id: "Kartun 2D", label: "Kartun 2D" },
+  { id: "3D Lucu", label: "3D Lucu" },
+  { id: "Buku Cerita", label: "Buku Cerita" },
 ];
 
 const PIPELINE_STAGES = [
@@ -239,14 +237,6 @@ export function CreateStoryTab({
     await clearUploadedCharacterPhoto();
     setUploadedPhoto(null);
     setPhotoNotice("Foto karakter dihapus. Kembali memakai acuan bawaan.");
-  };
-
-  const handleUseDefaultMiko = () => {
-    setForm((prev) => ({
-      ...prev,
-      mainCharacter: "Miko si kucing oranye memakai syal biru",
-    }));
-    setPhotoNotice("Karakter diatur ke Miko si kucing oranye bawaan.");
   };
 
   const handleSelectImageSource = (src: ImageSource) => {
@@ -368,6 +358,11 @@ export function CreateStoryTab({
       setAiIdeaMsg("Sambungkan internet terlebih dahulu agar Gemini (gratis) bisa membuat ide cerita.");
       return;
     }
+    const detected = detectArtStyleFromPrompt(aiPromptInput);
+    const effectiveStyle: ArtStyle = detected || aiPromptStyle;
+    if (detected && detected !== aiPromptStyle) {
+      setAiPromptStyle(detected);
+    }
     setAiIdeaLoading(true);
     setAiIdeaMsg("Gemini sedang merangkai judul & cerita seru...");
     try {
@@ -378,6 +373,7 @@ export function CreateStoryTab({
           promptIdea: aiPromptInput.trim(),
           ageGroup: form.ageGroup,
           sceneCount: aiPromptScenes,
+          artStyle: effectiveStyle,
           targetPlatform: form.targetPlatform || "wa_status",
           targetAspect: form.targetAspect || getPlatformPreset(form.targetPlatform).aspect,
         }),
@@ -411,15 +407,15 @@ export function CreateStoryTab({
         ...prev,
         title: nextIdea.title,
         mainCharacter: nextIdea.mainCharacter,
-        moralMessage: nextIdea.moralMessage,
+        moralMessage: prev.moralMessage.trim() || nextIdea.moralMessage,
         desiredSceneCount: aiPromptScenes,
         durationSec: matchedOpt.durationSec,
-        artStyle: aiPromptStyle,
+        artStyle: effectiveStyle,
       }));
       handleSelectImageSource("upload");
       setFormError("");
       setAiIdeaMsg(
-        `Ide seru siap (${aiPromptScenes} adegan)! Kamu bisa langsung tekan "Buat Cerita + Prompt WA (${aiPromptScenes} Adegan)" di bawah.`
+        `Ide seru gaya ${effectiveStyle} siap (${aiPromptScenes} adegan)! Tekan "Buat Prompt WA (${aiPromptScenes} Adegan)" atau "BUAT ANIMASI".`
       );
     } catch (err) {
       setAiIdeaMsg(err instanceof Error ? err.message : "Gagal membuat ide cerita AI.");
@@ -428,33 +424,42 @@ export function CreateStoryTab({
     }
   };
 
-  const handleStartPromptWaStory = () => {
+  const handleStartPromptWaStory = (sourceOverride: ImageSource = "upload") => {
     const matchedOpt =
       SCENE_COUNT_OPTIONS.find((o) => o.count === aiPromptScenes) || SCENE_COUNT_OPTIONS[0];
     const resolvedTitle =
-      aiIdeaResult?.title || form.title.trim() || aiPromptInput.trim();
+      aiIdeaResult?.title || aiPromptInput.trim() || form.title.trim();
     const resolvedChar =
       aiIdeaResult?.mainCharacter ||
       form.mainCharacter.trim() ||
       "Miko si kucing kampung oranye berbulu halus dengan syal biru";
     if (!resolvedTitle) {
-      setAiIdeaMsg(
-        "Tulis ide / judul prompt dulu, atau tekan tombol Buat Ide Cerita Menarik (AI) di atas."
-      );
+      const msg =
+        "Tulis judul / prompt cerita dulu, atau tekan tombol Buat Ide Cerita Menarik (AI).";
+      setAiIdeaMsg(msg);
+      setFormError(msg);
       return;
+    }
+    const effectiveStyle: ArtStyle =
+      detectArtStyleFromPrompt(aiPromptInput) ||
+      detectArtStyleFromPrompt(resolvedTitle) ||
+      aiPromptStyle;
+    if (effectiveStyle !== aiPromptStyle) {
+      setAiPromptStyle(effectiveStyle);
     }
     const nextForm: StoryFormDraft = {
       ...form,
       title: resolvedTitle,
       mainCharacter: resolvedChar,
-      moralMessage: aiIdeaResult?.moralMessage || form.moralMessage,
+      moralMessage: form.moralMessage.trim() || aiIdeaResult?.moralMessage || "",
       desiredSceneCount: aiPromptScenes,
       durationSec: matchedOpt.durationSec,
-      artStyle: aiPromptStyle,
+      artStyle: effectiveStyle,
     };
     setForm(nextForm);
-    handleSelectImageSource("upload");
-    void runPipeline(null, "upload", nextForm);
+    setFormError("");
+    handleSelectImageSource(sourceOverride);
+    void runPipeline(null, sourceOverride, nextForm);
   };
 
   const handleRandomIdea = () => {
@@ -463,8 +468,18 @@ export function CreateStoryTab({
     const picked = pool[Math.floor(Math.random() * pool.length)];
     const keepPlatform = form.targetPlatform || "wa_status";
     const keepAspect = form.targetAspect || getPlatformPreset(keepPlatform).aspect;
+    const matchedOpt =
+      SCENE_COUNT_OPTIONS.find((o) => o.count === aiPromptScenes) || SCENE_COUNT_OPTIONS[0];
+    const nextStyle = detectArtStyleFromPrompt(picked.title) || picked.artStyle || aiPromptStyle;
+    setAiPromptInput(picked.title);
+    setAiPromptStyle(nextStyle);
+    setAiIdeaResult(null);
+    setAiIdeaMsg(`Ide acak dipilih (gaya ${nextStyle}).`);
     setForm({
       ...picked,
+      artStyle: nextStyle,
+      desiredSceneCount: matchedOpt.count,
+      durationSec: matchedOpt.durationSec,
       targetPlatform: keepPlatform,
       targetAspect: keepAspect,
     });
@@ -1447,11 +1462,40 @@ export function CreateStoryTab({
               Judul / Prompt Cerita Bebas
             </label>
             <textarea
-              rows={2}
+              rows={3}
               value={aiPromptInput}
-              onChange={(e) => setAiPromptInput(e.target.value)}
-              placeholder="Contoh: Kucing oranye menemukan naga kecil di sawah saat hujan (atau kosongkan agar AI mengarang sendiri)"
+              onChange={(e) => {
+                const val = e.target.value;
+                setAiPromptInput(val);
+                const detected = detectArtStyleFromPrompt(val);
+                setForm((prev) => ({
+                  ...prev,
+                  title: val,
+                  ...(detected ? { artStyle: detected } : {}),
+                }));
+                if (detected) {
+                  setAiPromptStyle(detected);
+                }
+                if (aiIdeaResult && val.trim() !== aiIdeaResult.title.trim()) {
+                  setAiIdeaResult(null);
+                }
+                setFormError("");
+              }}
+              placeholder="Contoh: Cerita 3D kucing oranye menemukan naga kecil di sawah saat hujan (atau tulis 2D, buku cerita, atau realistis — gaya gambar otomatis menyesuaikan)"
               className="w-full rounded-[14px] border border-[#6C4CF1]/25 bg-white p-3 text-[15px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-[13.5px] font-bold text-[#33261A]">
+              Pesan Moral <span className="font-sans text-[12px] font-normal text-[#6E5D4E]">(boleh kosong)</span>
+            </label>
+            <input
+              type="text"
+              value={form.moralMessage}
+              onChange={(e) => setForm((prev) => ({ ...prev, moralMessage: e.target.value }))}
+              placeholder="Contoh: Kejujuran membuat hati tenang dan disayang banyak orang."
+              className="h-[48px] w-full rounded-[14px] border border-[#6C4CF1]/20 bg-white px-3.5 text-[14.5px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
             />
           </div>
 
@@ -1499,33 +1543,96 @@ export function CreateStoryTab({
 
           <div className="space-y-2">
             <p className="text-[13.5px] font-bold text-[#33261A]">Gaya Gambar Prompt WA AI</p>
-            <div className="flex flex-wrap gap-2">
-              {(["Realistis", "3D Lucu", "Buku Cerita"] as ArtStyle[]).map((st) => {
-                const active = aiPromptStyle === st;
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {PROMPT_ART_STYLES.map((st) => {
+                const active = aiPromptStyle === st.id;
                 return (
                   <button
-                    key={st}
+                    key={st.id}
                     type="button"
                     onClick={() => {
-                      setAiPromptStyle(st);
-                      setForm((prev) => ({ ...prev, artStyle: st }));
+                      setAiPromptStyle(st.id);
+                      setForm((prev) => ({ ...prev, artStyle: st.id }));
                     }}
-                    className={`min-h-[42px] flex-1 min-w-[90px] rounded-[12px] px-3 text-[13px] font-bold whitespace-nowrap transition ${
+                    className={`min-h-[44px] rounded-[12px] px-2.5 text-[13px] font-bold whitespace-nowrap transition ${
                       active
                         ? "bg-[#2FA8FF] text-white shadow-xs"
                         : "bg-white text-[#33261A] border border-[#33261A]/12 hover:bg-[#2FA8FF]/10"
                     }`}
                   >
-                    {st === "Realistis" ? "Realistis (Foto)" : st}
+                    {st.label}
                   </button>
                 );
               })}
             </div>
+            {(() => {
+              const detected = detectArtStyleFromPrompt(aiPromptInput);
+              return detected ? (
+                <p className="text-[12px] font-semibold text-emerald-700">
+                  Terdeteksi otomatis dari prompt: <strong>{detected}</strong> (cerita &amp; prompt WA mengikuti gaya ini).
+                </p>
+              ) : (
+                <p className="text-[12px] text-[#6E5D4E]">
+                  Tulis kata <strong>3D</strong>, <strong>2D</strong>, <strong>buku cerita</strong>, atau <strong>realistis</strong> di prompt agar gaya terpilih otomatis.
+                </p>
+              );
+            })()}
+          </div>
+
+          {/* Foto Acuan Karakter (Opsional) */}
+          <div className="space-y-2 rounded-[14px] bg-white/80 p-3 border border-[#33261A]/10">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleUploadCharacterPhoto}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[12.5px] font-bold text-[#33261A]">
+                Foto Karakter Acuan <span className="font-normal text-[#6E5D4E]">(opsional)</span>
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#6C4CF1]/25 bg-[#FFF8EC] px-3 text-[12.5px] font-bold text-[#6C4CF1] whitespace-nowrap hover:bg-[#FFF1B8]"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 shrink-0" />
+                  <span>{uploadedPhoto ? "Ganti Foto" : "Upload Foto"}</span>
+                </button>
+                {uploadedPhoto && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearUploadedPhoto()}
+                    className="flex min-h-[38px] items-center gap-1 rounded-[10px] border border-red-200 bg-white px-2.5 text-[12px] font-bold text-red-700 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Hapus</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {uploadedPhoto && (
+              <div className="flex items-center gap-2.5">
+                <img
+                  src={uploadedPhoto.dataUrl}
+                  alt="Pratinjau foto karakter"
+                  className="h-12 w-12 shrink-0 rounded-[10px] object-cover border border-[#33261A]/10"
+                />
+                <span className="min-w-0 truncate text-[12.5px] font-semibold text-[#33261A]">
+                  {uploadedPhoto.name}
+                </span>
+              </div>
+            )}
+            {photoNotice && (
+              <p className="text-[12px] font-semibold text-[#6C4CF1]">{photoNotice}</p>
+            )}
           </div>
 
           {aiIdeaResult && (
             <div className="rounded-[14px] border border-[#6C4CF1]/25 bg-white p-3.5 space-y-1.5">
-              <p className="text-[12px] font-extrabold text-[#6C4CF1]">Hasil Ide AI (sudah diisi ke formulir):</p>
+              <p className="text-[12px] font-extrabold text-[#6C4CF1]">Hasil Ide AI (siap dibuat):</p>
               <p className="font-display text-[17px] font-bold leading-snug text-[#33261A]">
                 {aiIdeaResult.title}
               </p>
@@ -1561,7 +1668,7 @@ export function CreateStoryTab({
             </button>
             <button
               type="button"
-              onClick={handleStartPromptWaStory}
+              onClick={() => handleStartPromptWaStory("upload")}
               className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-[14px] bg-emerald-600 px-4 text-[14px] font-bold text-white shadow-xs hover:bg-emerald-700"
             >
               <MessageCircle className="h-4 w-4 shrink-0" />
@@ -1570,327 +1677,6 @@ export function CreateStoryTab({
           </div>
         </section>
 
-        {/* Langkah 1 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
-          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
-            1. Judul atau ide cerita
-          </label>
-          <textarea
-            rows={2}
-            value={form.title}
-            onChange={(e) => setForm({ ...form, title: e.target.value })}
-            placeholder="Contoh: Anak yang baik hati mengembalikan uang yang ditemukan di jalan"
-            className="w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 p-3.5 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
-          />
-          <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
-            Bebas menulis ide apa saja. AI otomatis menjaga cerita tetap aman untuk anak.
-          </p>
-        </div>
-
-        {/* Langkah 2 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2 space-y-3">
-          <div>
-            <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
-              2. Karakter utama
-            </label>
-            <input
-              type="text"
-              value={form.mainCharacter}
-              onChange={(e) => setForm({ ...form, mainCharacter: e.target.value })}
-              placeholder="Contoh: Miko si kucing oranye, harimau, robot, anak bernama Budi"
-              className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
-            />
-          </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleUploadCharacterPhoto}
-          />
-
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="flex min-h-[52px] flex-1 min-w-[160px] items-center justify-center gap-2 rounded-[14px] bg-[#6C4CF1] px-4 text-[14px] font-bold text-white whitespace-nowrap hover:bg-[#5436D6]"
-            >
-              <ImagePlus className="h-4 w-4 shrink-0" />
-              <span>{uploadedPhoto ? "Ganti Gambar" : "Upload Foto Karakter"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleUseDefaultMiko}
-              className="flex min-h-[52px] flex-1 min-w-[160px] items-center justify-center gap-2 rounded-[14px] border border-[#6C4CF1]/25 bg-[#FFF8EC] px-4 text-[14px] font-bold text-[#6C4CF1] whitespace-nowrap hover:bg-[#FFF1B8]"
-            >
-              <Sparkles className="h-4 w-4 shrink-0" />
-              <span>Pakai Miko Bawaan</span>
-            </button>
-          </div>
-
-          {uploadedPhoto && (
-            <div className="space-y-2.5 rounded-[16px] bg-[#FFF8EC] p-3 border border-[#33261A]/10">
-              <div className="aspect-video w-full overflow-hidden rounded-[12px] bg-white">
-                <img
-                  src={uploadedPhoto.dataUrl}
-                  alt="Pratinjau foto karakter yang diunggah"
-                  className="h-full w-full object-cover"
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0 truncate text-[13px] font-bold text-[#33261A]">
-                  {uploadedPhoto.name}
-                </span>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex min-h-[40px] items-center gap-1 rounded-[10px] border border-[#6C4CF1]/25 bg-white px-3 text-[13px] font-bold text-[#6C4CF1] whitespace-nowrap"
-                  >
-                    <ImagePlus className="h-3.5 w-3.5" />
-                    <span>Ganti Gambar</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleClearUploadedPhoto()}
-                    className="flex min-h-[40px] items-center gap-1 rounded-[10px] border border-red-200 bg-white px-3 text-[13px] font-bold text-red-700 whitespace-nowrap"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Hapus Gambar</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {photoNotice && (
-            <p className="text-[13px] font-semibold text-[#6C4CF1]">{photoNotice}</p>
-          )}
-        </div>
-
-        {/* Langkah 3 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
-          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">3. Umur anak</p>
-          <div className="flex flex-wrap gap-2">
-            {AGE_GROUPS.map((age) => {
-              const active = form.ageGroup === age;
-              return (
-                <button
-                  key={age}
-                  type="button"
-                  onClick={() => setForm({ ...form, ageGroup: age })}
-                  className={`flex min-h-[52px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-center text-[14px] font-bold whitespace-nowrap transition ${
-                    active
-                      ? "bg-[#6C4CF1] text-white shadow-xs"
-                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                  }`}
-                >
-                  {age}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Langkah 5 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10">
-          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">5. Gaya gambar</p>
-          <div className="flex flex-wrap gap-2">
-            {ART_STYLES.map((st) => {
-              const active = form.artStyle === st.id;
-              return (
-                <button
-                  key={st.id}
-                  type="button"
-                  onClick={() => setForm({ ...form, artStyle: st.id })}
-                  className={`flex min-h-[52px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-center text-[14px] font-bold whitespace-nowrap transition ${
-                    active
-                      ? "bg-[#2FA8FF] text-white shadow-xs"
-                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#2FA8FF]/15"
-                  }`}
-                >
-                  {st.id}
-                </button>
-              );
-            })}
-          </div>
-          <p className="mt-2 text-[13px] text-[#6E5D4E]">
-            {ART_STYLES.find((s) => s.id === form.artStyle)?.desc}
-          </p>
-
-          <div className="mt-4 border-t border-[#33261A]/10 pt-3">
-            <p className="mb-2 text-[14px] font-bold text-[#33261A]">Sumber gambar</p>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleSelectImageSource("upload")}
-                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
-                  imageSource === "upload"
-                    ? "bg-[#FF8A3D] text-white shadow-xs"
-                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                }`}
-              >
-                Upload Sendiri (Gratis)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectImageSource("story_svg")}
-                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
-                  imageSource === "story_svg"
-                    ? "bg-[#6C4CF1] text-white shadow-xs"
-                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                }`}
-              >
-                Ilustrasi AI (Gratis)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectImageSource("ai")}
-                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
-                  imageSource === "ai"
-                    ? "bg-[#6C4CF1] text-white shadow-xs"
-                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                }`}
-              >
-                Lukisan AI (Berbayar)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectImageSource("builtin")}
-                className={`flex min-h-[54px] items-center justify-center rounded-[14px] px-2 text-center text-[12px] font-bold leading-tight transition ${
-                  imageSource === "builtin"
-                    ? "bg-[#6C4CF1] text-white shadow-xs"
-                    : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                }`}
-              >
-                Contoh Miko
-              </button>
-            </div>
-            <p className="mt-1.5 text-[12px] text-[#6E5D4E]">
-              {imageSource === "upload"
-                ? "Paling realistis & gratis! Aplikasi membuat naskah, suara narator & prompt siap salin per adegan. Buat gambar realistis di AI gratis (ChatGPT, Leonardo, Mage, dll.) lalu upload per adegan."
-                : imageSource === "story_svg"
-                ? "AI menggambar ilustrasi unik tiap adegan sesuai tokoh dan isi cerita (gratis, tanpa Billing)."
-                : imageSource === "ai"
-                ? "Membuat lukisan detail per adegan. Perlu kunci Gemini berbayar (Billing aktif) di server."
-                : "Memakai ilustrasi contoh kucing Miko untuk uji coba cepat."}
-            </p>
-          </div>
-        </div>
-
-        {/* Langkah 4 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
-          <p className="mb-3 font-display text-[18px] font-bold text-[#33261A]">
-            4. Durasi video / Jumlah adegan (6–30)
-          </p>
-
-          <p className="mb-2 text-[13px] font-bold text-[#6C4CF1]">
-            Pilih per adegan (sama dengan Ruang Prompt AI):
-          </p>
-          <div className="mb-4 grid grid-cols-5 gap-1.5 sm:gap-2">
-            {SCENE_COUNT_OPTIONS.map((opt) => {
-              const active =
-                form.desiredSceneCount === opt.count ||
-                (!form.desiredSceneCount && plan.sceneCount === opt.count);
-              return (
-                <button
-                  key={opt.count}
-                  type="button"
-                  onClick={() => {
-                    setAiPromptScenes(opt.count);
-                    setForm({
-                      ...form,
-                      desiredSceneCount: opt.count,
-                      durationSec: opt.durationSec,
-                    });
-                  }}
-                  className={`flex min-h-[52px] flex-col items-center justify-center rounded-[12px] px-1 text-center transition tabular-nums ${
-                    active
-                      ? "bg-[#6C4CF1] text-white shadow-xs"
-                      : "bg-[#FFF8EC] text-[#33261A] border border-[#33261A]/10 hover:bg-[#FFF1B8]"
-                  }`}
-                >
-                  <span className="text-[15px] font-extrabold leading-none">{opt.count}</span>
-                  <span
-                    className={`mt-0.5 text-[10px] font-bold ${
-                      active ? "text-[#FFC93D]" : "text-[#6E5D4E]"
-                    }`}
-                  >
-                    adegan
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <p className="mb-2 text-[13px] font-bold text-[#6E5D4E]">
-            Atau pilih berdasarkan durasi video:
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {DURATION_OPTIONS.map((d) => {
-              const active = !form.desiredSceneCount && form.durationSec === d.seconds;
-              return (
-                <button
-                  key={d.seconds}
-                  type="button"
-                  onClick={() => {
-                    setForm({ ...form, durationSec: d.seconds, desiredSceneCount: undefined });
-                    const est = calculateStoryPlan(d.seconds).sceneCount;
-                    if (SCENE_COUNT_OPTIONS.some((o) => o.count === est)) {
-                      setAiPromptScenes(est);
-                    }
-                  }}
-                  className={`flex min-h-[50px] flex-1 min-w-[92px] items-center justify-center rounded-[14px] px-3 text-[14px] sm:text-[15px] font-bold whitespace-nowrap transition tabular-nums ${
-                    active
-                      ? "bg-[#2FA8FF] text-white shadow-xs"
-                      : "bg-[#FFF8EC] text-[#33261A] hover:bg-[#FFF1B8]"
-                  }`}
-                >
-                  {d.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="mt-4 rounded-[14px] bg-[#FFF1B8]/70 px-4 py-3 text-[14px] font-bold text-[#33261A] tabular-nums">
-            {getPlatformPreset(form.targetPlatform).shortLabel} ·{" "}
-            {form.targetAspect || getPlatformPreset(form.targetPlatform).aspect} (
-            {getResolutionLabel("720p", form.targetAspect || getPlatformPreset(form.targetPlatform).aspect)}) ·{" "}
-            {plan.sceneCount} adegan ({plan.label}), sekitar {formatIndonesianNumber(plan.wordCount)} kata,{" "}
-            {imageSource === "upload"
-              ? `${plan.sceneCount} slot gambar upload sendiri`
-              : imageSource === "builtin"
-              ? "contoh Miko"
-              : imageSource === "story_svg"
-              ? `${plan.sceneCount} ilustrasi AI sesuai cerita (gratis)`
-              : `${plan.aiImagesCount} lukisan dibuat AI`}
-            , video sekitar {plan.estimatedSizeMb} MB
-          </div>
-          <p className="mt-1.5 text-[13px] text-[#6E5D4E]">
-            {imageSource === "upload"
-              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Kamu bebas upload gambar realistis/3D buatan sendiri per adegan memakai prompt siap salin.`
-              : imageSource === "story_svg"
-              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Setiap adegan digambar unik oleh AI sesuai tokoh & alur cerita.`
-              : imageSource === "builtin"
-              ? `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Memakai gambar contoh kucing Miko.`
-              : `Hitungan otomatis: 1 adegan berdurasi ${plan.sceneDurationSec} detik · Termasuk 1 gambar acuan karakter & 1 sampul.`}
-          </p>
-        </div>
-
-        {/* Langkah 6 */}
-        <div className="rounded-[20px] bg-white p-5 shadow-sm border border-[#33261A]/10 lg:col-span-2">
-          <label className="mb-2 block font-display text-[18px] font-bold text-[#33261A]">
-            6. Pesan moral <span className="font-sans text-[14px] font-normal text-[#6E5D4E]">(boleh kosong)</span>
-          </label>
-          <input
-            type="text"
-            value={form.moralMessage}
-            onChange={(e) => setForm({ ...form, moralMessage: e.target.value })}
-            placeholder="Contoh: Kejujuran membuat hati tenang dan disayang banyak orang."
-            className="h-[54px] w-full rounded-[14px] border border-[#33261A]/20 bg-[#FFF8EC]/60 px-4 text-[16px] text-[#33261A] outline-none focus:border-[#6C4CF1] focus:ring-2 focus:ring-[#6C4CF1]/20"
-          />
-        </div>
         {/* Ringkasan Tujuan Master Folder & Watermark */}
         <div className="rounded-[20px] bg-white p-4 shadow-sm border border-[#33261A]/10 lg:col-span-2 space-y-2.5">
           <div className="flex items-center justify-between gap-2 rounded-[14px] bg-[#FFF8EC] px-3.5 py-2.5">
@@ -1941,7 +1727,7 @@ export function CreateStoryTab({
       <div className="sticky bottom-[76px] z-20 mt-4">
         <button
           type="button"
-          onClick={() => runPipeline(null)}
+          onClick={() => handleStartPromptWaStory(imageSource)}
           className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-[18px] bg-[#FF8A3D] px-6 text-[17px] font-bold text-white shadow-lg shadow-[#FF8A3D]/30 transition hover:bg-[#EA7121] active:scale-[0.99]"
         >
           <Film className="h-6 w-6 shrink-0" />

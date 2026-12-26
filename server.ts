@@ -212,9 +212,10 @@ app.post("/api/ai/prompt-idea", async (req, res) => {
       return;
     }
 
-    const { promptIdea, ageGroup, sceneCount, targetPlatform, targetAspect } = req.body ?? {};
+    const { promptIdea, ageGroup, sceneCount, targetPlatform, targetAspect, artStyle } = req.body ?? {};
     const cleanPrompt = String(promptIdea ?? "").trim().slice(0, 400);
     const cleanAge = String(ageGroup ?? "6-8 tahun").trim();
+    const cleanStyle = String(artStyle ?? "Realistis").trim();
     const targetScenes = Math.max(6, Math.min(30, Number(sceneCount) || 6));
     const cleanPlatform = String(targetPlatform ?? "wa_status").trim();
     const cleanAspect = String(targetAspect ?? "9:16").trim();
@@ -230,14 +231,23 @@ app.post("/api/ai/prompt-idea", async (req, res) => {
     };
     const platformName = platformLabelMap[cleanPlatform] || "Video Anak";
 
+    const styleNote =
+      cleanStyle === "3D Lucu"
+        ? "Gaya visual: Animasi 3D lembut seperti film modern."
+        : cleanStyle === "Kartun 2D"
+        ? "Gaya visual: Kartun 2D ceria dengan garis tegas dan warna cerah."
+        : cleanStyle === "Buku Cerita"
+        ? "Gaya visual: Ilustrasi Buku Cerita cat air hangat."
+        : "Gaya visual: Realistis alami seperti foto asli.";
+
     const userInput = cleanPrompt
       ? [
           `Pengguna menulis ide/prompt bebas berikut:`,
           `"${cleanPrompt}"`,
-          `Target upload: ${platformName} (skala ${cleanAspect}).`,
-          `Kembangkan menjadi 1 konsep cerita anak Indonesia yang SANGAT menarik, seru, lucu, menyentuh, dan aman untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName}.`,
+          `Target upload: ${platformName} (skala ${cleanAspect}). ${styleNote}`,
+          `Kembangkan menjadi 1 konsep cerita anak Indonesia yang SANGAT menarik, seru, lucu, menyentuh, dan aman untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName}. Pastikan nuansa dan deskripsi karakter sesuai gaya visual tersebut.`,
         ].join("\n")
-      : `Ciptakan 1 ide cerita dongeng anak Indonesia yang segar, unik, seru, dan penuh imajinasi untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName} (skala ${cleanAspect}). Jangan mengulang cerita klasik yang membosankan.`;
+      : `Ciptakan 1 ide cerita dongeng anak Indonesia yang segar, unik, seru, dan penuh imajinasi untuk umur ${cleanAge}, cocok dibuat ${targetScenes} adegan untuk ${platformName} (skala ${cleanAspect}). ${styleNote} Jangan mengulang cerita klasik yang membosankan.`;
 
     const models = ["gemini-helium", "gemini-3.5-flash-lite"];
     let interaction;

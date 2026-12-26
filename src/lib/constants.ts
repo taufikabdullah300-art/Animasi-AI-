@@ -140,6 +140,24 @@ export function getResolutionLabel(quality: ExportQuality, aspect: ExportAspect)
   return `${Math.round((base * 16) / 9)}×${base}`;
 }
 
+export function detectArtStyleFromPrompt(text: string): "Realistis" | "Kartun 2D" | "3D Lucu" | "Buku Cerita" | null {
+  const raw = (text || "").trim();
+  if (!raw) return null;
+  if (/\b(3d|3\s*dimensi|pixar|cgi|blender|animasi\s*3d)\b/i.test(raw)) {
+    return "3D Lucu";
+  }
+  if (/\b(2d|2\s*dimensi|kartun|cartoon|anime|animasi\s*2d|vektor|flat\s*art)\b/i.test(raw)) {
+    return "Kartun 2D";
+  }
+  if (/\b(buku\s*cerita|dongeng\s*klasik|cat\s*air|watercolor|ilustrasi|storybook|picture\s*book|sketsa)\b/i.test(raw)) {
+    return "Buku Cerita";
+  }
+  if (/\b(realistis|realistik|realistic|photorealistic|foto\s*asli|seperti\s*asli|nyata|kamera|dslr|kucing\s*beneran|hewan\s*asli|foto)\b/i.test(raw)) {
+    return "Realistis";
+  }
+  return null;
+}
+
 export const DURATION_OPTIONS = [
   { seconds: 30, label: "30 detik", sceneSec: 5 },
   { seconds: 60, label: "1 menit", sceneSec: 5 },

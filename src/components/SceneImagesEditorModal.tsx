@@ -12,11 +12,11 @@ import {
   X,
 } from "lucide-react";
 import { SceneItem, StoryItem } from "../types";
-import { getPlatformPreset } from "../lib/constants";
+import { detectArtStyleFromPrompt, getPlatformPreset } from "../lib/constants";
 import { saveStory } from "../lib/storage";
 import { isNativeAndroid } from "../lib/nativeBridge";
 
-type PromptLook = "realistis" | "3d" | "kartun";
+type PromptLook = "realistis" | "2d" | "3d" | "kartun";
 
 const PROMPT_LOOK_OPTIONS: Array<{ id: PromptLook; label: string; clause: string }> = [
   {
@@ -26,10 +26,16 @@ const PROMPT_LOOK_OPTIONS: Array<{ id: PromptLook; label: string; clause: string
       "photorealistic natural photography, real fur and lifelike anatomy, soft natural cinematic lighting, shallow depth of field, high detail, DSLR 50mm lens, NO cartoon, NO text, NO watermark",
   },
   {
-    id: "3d",
-    label: "3D Film Halus",
+    id: "2d",
+    label: "Kartun 2D",
     clause:
-      "high-end 3D animated movie still, soft fur texture, warm cinematic lighting, expressive lifelike eyes, natural proportions, NO text, NO watermark",
+      "clean 2D cartoon children's animation still, thick crisp outlines, bright cheerful colors, expressive faces, flat cel shading, NO 3D, NO photorealistic, NO text, NO watermark",
+  },
+  {
+    id: "3d",
+    label: "3D Lucu",
+    clause:
+      "high-end 3D animated movie still, soft fur texture, warm cinematic lighting, expressive lifelike eyes, natural proportions, NO 2D flat cartoon, NO text, NO watermark",
   },
   {
     id: "kartun",
@@ -109,10 +115,14 @@ export function SceneImagesEditorModal({
   onPlay,
   onExport,
 }: SceneImagesEditorModalProps) {
+  const detectedTitleStyle = detectArtStyleFromPrompt(story.title);
+  const resolvedStyle = detectedTitleStyle || story.artStyle;
   const initialLook: PromptLook =
-    story.artStyle === "3D Lucu"
+    resolvedStyle === "3D Lucu"
       ? "3d"
-      : story.artStyle === "Buku Cerita"
+      : resolvedStyle === "Kartun 2D"
+      ? "2d"
+      : resolvedStyle === "Buku Cerita"
       ? "kartun"
       : "realistis";
   const [activeStory, setActiveStory] = useState<StoryItem>(story);
